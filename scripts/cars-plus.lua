@@ -1,6 +1,6 @@
 script_name('Cars Plus')
 script_author('ArzHub')
-script_version('1.2.0')
+script_version('1.3.0')
 script_url('https://arzhub.top/hub/cars-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/cars-plus
@@ -56,9 +56,7 @@ local function saveConfig()
     inicfg.save(config, configPath)
 end
 
--- Saved choices: sort order, order of the starred block, card density of the list.
--- The page owns the valid keys and falls back to default on an unknown one; Lua only keeps a key
--- that is safe inside a JS string literal.
+-- The page owns the valid keys; Lua only keeps one that is safe inside a JS string literal.
 local OPTS = { 'sort', 'fav', 'view' }
 
 local function isOpt(name)
@@ -95,6 +93,15 @@ local BOOT_TEMPLATE = [==[
     const SCORE = 'ah-score';
     const FUEL = 'ah-fuel';
     const CALL = 'ah-call';
+    const UNLOAD = 'ah-unload';
+    const CHIP = 'ah-chip';
+    const GID = 'ah-gid';
+    const GID_TAG = 'ah-gid-tag';
+    const UNLOAD_TIMEOUT = 4000;
+    // The server silently ignores a press that comes right with the car page, so: a pause, then up to three presses.
+    const UNLOAD_PRESS_DELAY = 500;
+    const UNLOAD_RETRY = 1500; // longer than the server's usual answer, so a taken press is not repeated.
+    const UNLOAD_PRESSES = 3;
     const VIEW_CLS = { reduced: 'ah-view-reduced', compact: 'ah-view-compact' };
 
     const prev = window.__ahCarsPlus;
@@ -123,6 +130,7 @@ local BOOT_TEMPLATE = [==[
         viewCompact: '\u0412\u0438\u0434: \u043a\u043e\u043c\u043f\u0430\u043a\u0442\u043d\u044b\u0439', // Вид: компактный
         call: '\u0412\u044b\u0437\u0432\u0430\u0442\u044c', // Вызвать
         nativeCall: '\u0412\u044b\u0437\u0432\u0430\u0442\u044c \u0437\u0430', // Вызвать за
+        unload: '\u0412\u044b\u0433\u0440\u0443\u0437\u0438\u0442\u044c', // Выгрузить
     };
 
     const MODES = [
@@ -141,21 +149,20 @@ local BOOT_TEMPLATE = [==[
         { k: 'first', t: T.hFav, s: T.vOld },
     ];
 
-    // Card density, switched in a circle by the button next to the filter.
     const VIEWS = [
         { k: 'default', t: T.viewDefault },
         { k: 'reduced', t: T.viewReduced },
         { k: 'compact', t: T.viewCompact },
     ];
 
-    const state = { q: '', sort: 'default', fav: 'default', view: 'default', open: false, byId: new Map(), seq: 0 };
-    // Saved choices from the config; an unknown key keeps the default.
+    // unload: null, or { id, button (from pushActions), presses (0 until the first press), timer }.
+    const state = { q: '', sort: 'default', fav: 'default', view: 'default', open: false, byId: new Map(), seq: 0, unload: null };
     [['sort', MODES, SAVED_SORT], ['fav', FAV_MODES, SAVED_FAV], ['view', VIEWS, SAVED_VIEW]]
         .forEach(([f, list, k]) => { if (list.some((m) => m.k === k)) state[f] = k; });
-    // The choice is kept in the script's config: the page reports it to Lua.
-    const save = (what, k) => {
-        try { window.cef.SendMessage('__PREFIX__' + what + '|' + k, 0); } catch (e) {}
+    const send = (msg) => {
+        try { window.cef.SendMessage(msg, 0); } catch (e) { console.log('[ah-cars-plus] send failed: ' + msg + ' ' + e); }
     };
+    const save = (what, k) => send('__PREFIX__' + what + '|' + k);
 
     // Same fluid size formula Arizona's CSS uses.
     const gs = (n) => {
@@ -178,6 +185,7 @@ local BOOT_TEMPLATE = [==[
     // Case-insensitive, yo equals ye, runs of spaces collapse.
     const norm = (s) => String(s || '').toLowerCase().replace(/\u0451/g, '\u0435').replace(/\s+/g, ' ').trim();
     const NATIVE_CALL = norm(T.nativeCall);
+    const UNLOAD_TITLE = norm(T.unload);
     const ownText = (e) => {
         let s = '';
         e.childNodes.forEach((n) => { if (n.nodeType === 3) s += n.textContent; });
@@ -202,6 +210,7 @@ local BOOT_TEMPLATE = [==[
         state.byId.set(v.id, Object.assign(old || { _index: state.seq++ }, v));
     };
     const onEvent = (name, args) => {
+        if (state.unload) unloadOnEvent(name, args);
         if (name === 'cef.modals.showModal') {
             if (String(args).indexOf('carMenu') !== -1) { state.byId.clear(); state.seq = 0; }
             return;
@@ -220,7 +229,7 @@ local BOOT_TEMPLATE = [==[
     let origExec = null;
     let hookOn = true;
     const hooked = function (name, args) {
-        if (hookOn) { try { onEvent(String(name), args); } catch (e) {} }
+        if (hookOn) { try { onEvent(String(name), args); } catch (e) { console.log('[ah-cars-plus] onEvent: ' + e); } }
         return origExec.apply(this, arguments);
     };
     // Installed once: an inject can land before Arizona's deferred bundle defines executeEvent, so kick() retries.
@@ -230,6 +239,49 @@ local BOOT_TEMPLATE = [==[
         window.executeEvent = hooked;
     };
     installHook();
+    //endregion
+
+    //region UNLOAD - «Выгрузить» lives on the car page only: open it, press the button by its title
+    // reason: what failed, for Lua; none when done, closed by the player, refused in chat or torn down.
+    function unloadEnd(reason) {
+        const u = state.unload;
+        if (!u) return;
+        clearTimeout(u.timer);
+        state.unload = null;
+        if (!reason) return;
+        // Not pressed yet: back to the list; after the press the page is the server's.
+        if (!u.presses) send('vehicleMenu.backToList');
+        send('__PREFIX__unload|' + reason);
+    }
+    function unloadPress() {
+        const u = state.unload;
+        u.presses++;
+        send('vehicleMenu.buttonClick|' + u.button);
+        if (u.presses < UNLOAD_PRESSES) u.timer = setTimeout(unloadPress, UNLOAD_RETRY);
+        else u.timer = setTimeout(() => unloadEnd('noreply'), UNLOAD_TIMEOUT);
+    }
+    function unloadOnEvent(name, args) {
+        const u = state.unload;
+        const menu = String(args).indexOf('carMenu') !== -1;
+        if (u.presses) {
+            // Done: the car comes as not loaded, or the window closes or reopens (Esc by the player too).
+            const data = name === 'event.vehicleMenu.pushVehicleItem' ? parseArgs(args) : null;
+            const v = data && data[0];
+            if ((name.indexOf('cef.modals.') === 0 && menu) || (v && v.id === u.id && v.status !== 'loaded')) unloadEnd();
+            return;
+        }
+        if (name === 'cef.modals.closeModal' && menu) { unloadEnd(); return; }
+        if (name === 'event.vehicleMenu.pushStats' && u.button != null) {
+            clearTimeout(u.timer);
+            u.timer = setTimeout(unloadPress, UNLOAD_PRESS_DELAY);
+            return;
+        }
+        if (name !== 'event.vehicleMenu.pushActions' || u.button != null) return;
+        const data = parseArgs(args);
+        const a = (data && Array.isArray(data[0]) ? data[0] : []).find((x) => x && norm(x.title) === UNLOAD_TITLE);
+        if (!a) { unloadEnd('nobutton'); return; }
+        u.button = a.id;
+    }
     //endregion
 
     //region CARDS - read from DOM, matched to packet data by title + quality score (the image falls back to -1.webp on load errors)
@@ -292,9 +344,7 @@ local BOOT_TEMPLATE = [==[
             if (v) { c.id = v.id; c.sure = sure; }
         });
     };
-    // Order of the phone's «Мой транспорт»: cars out in the world (a game id plate) by id, then the rest by id.
-    // Not by status: besides loaded/notLoaded there are garages, impound, rent, stolen..., all listed by id below.
-    // Cars rented from a dealer come with a negative id and are not in the phone list at all.
+    // The phone's «Мой транспорт» order: cars with a game id plate by id, then the rest by id; rented cars (negative id) are not listed.
     const gameIdOf = (v) => {
         const l = (v.labels || []).find((x) => x && x.icon === 'icon-id');
         return l && /^\d+$/.test(String(l.title)) ? String(l.title) : null;
@@ -408,7 +458,7 @@ local BOOT_TEMPLATE = [==[
             VR + CI + '__title-row{align-items:center;max-width:calc(100% - ' + gs(180) + ')}',
             VR + CI + '__favorite{margin-top:0}',
             VR + CI + '__status{height:' + gs(26) + '}',
-            VR + CI + '__labels{margin-top:0;flex-wrap:wrap;max-width:calc(100% - ' + gs(130) + ')}',
+            VR + CI + '__labels{margin-top:0;flex-wrap:wrap}',
             VR + CI + '__label{height:' + gs(34) + ';padding:' + gs(10) + ' ' + gs(12) + '}',
             VR + CI + '__item-rarity{left:auto;right:' + gs(12) + ';top:' + gs(12) + ';bottom:auto;width:auto;height:' + gs(24) + ';padding:0 ' + gs(10) + ';border-radius:' + gs(12) + ';z-index:3}',
             VR + CI + '__item-rarity-placement{display:none}',
@@ -422,15 +472,20 @@ local BOOT_TEMPLATE = [==[
             VC + CI + '__status-name{display:none}',
             VC + CI + '__labels{margin-top:0;flex:0 1 auto;min-width:0;overflow:hidden;gap:' + gs(6) + '}',
             VC + CI + '__label-value{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-            VC + ' .' + CALL + '{flex-shrink:0}',
+            VC + ' .' + CHIP + '{flex-shrink:0}',
             VC + CI + '__label{min-width:0;height:' + gs(30) + ';padding:' + gs(8) + ' ' + gs(10) + ';font-size:' + gs(13) + '}',
             VC + ' .' + FUEL + '{display:none}',
             VC + CI + '__item-rarity{left:0;top:0;bottom:0;right:auto;width:' + gs(5) + ';height:auto;border-radius:' + gs(5) + ' 0 0 ' + gs(5) + '}',
             VC + CI + '__item-rarity>*{display:none}',
             VC + ' .' + SCORE + '{flex-shrink:0;display:flex;align-items:center;justify-content:center;box-sizing:border-box;min-width:' + gs(56) + ';height:' + gs(30) + ';padding:0 ' + gs(10) + ';border-radius:' + gs(15) + ';color:hsla(0,0%,7%,.8);font-family:HeadingNowMedium;font-size:' + gs(14) + '}',
             VC + ' .' + SCORE + '--none{background:none!important;color:hsla(0,0%,100%,.4)}',
-            '.vehicle-menu-vehicle-item__label.' + CALL + '{cursor:pointer}',
-            '.vehicle-menu-vehicle-item__label.' + CALL + ':hover{background-color:hsla(0,0%,100%,.2)}',
+            '.' + GID + '{display:none}',
+            // In every view chips may run over the picture; keep them above it, or a click there opens the car page instead.
+            CI + '__labels{position:relative;z-index:2}',
+            // The pill is a flex row with a 5px gap; pull the tag closer so it reads as one phrase.
+            '.' + GID_TAG + '{margin-left:calc(-1 * ' + gs(2) + ');white-space:nowrap}',
+            '.vehicle-menu-vehicle-item__label.' + CHIP + '{cursor:pointer}',
+            '.vehicle-menu-vehicle-item__label.' + CHIP + ':hover{background-color:hsla(0,0%,100%,.2)}',
         ].join('\n');
         document.head.appendChild(st);
     };
@@ -439,43 +494,76 @@ local BOOT_TEMPLATE = [==[
     let cards = [];
 
     // Which car a card shows is resolved at click time: Svelte reuses cards by position.
-    const callFor = (it) => {
+    const cardAt = (it) => {
         const list = document.querySelector(LIST_SEL);
+        if (!list) return null;
+        const all = readCards(list);
+        attachIds(all);
+        return { all, c: all.find((x) => x.it === it) };
+    };
+    // Only status «loaded» has «Выгрузить» on its page; garages, impound and the rest are not unloaded from here.
+    const unloadable = (c) => {
+        const v = c && c.sure ? state.byId.get(c.id) : null;
+        return v && v.id >= 0 && v.status === 'loaded' ? v : null;
+    };
+    const callFor = (it) => {
+        const at = cardAt(it);
         let msg = 'unknown', trace = 'no list';
-        if (list) {
-            const all = readCards(list);
-            attachIds(all);
-            const c = all.find((x) => x.it === it);
+        if (at) {
+            const c = at.c;
             const r = c && c.sure ? phoneRow(c.id) : null;
             if (r) msg = [r.row, r.total, r.loaded, r.gameId, encodeURIComponent(c.title)].join('|');
-            trace = callTrace(all, c);
+            trace = callTrace(at.all, c);
         }
-        msg += '|' + encodeURIComponent(trace);
-        try { window.cef.SendMessage('__PREFIX__call|' + msg, 0); } catch (e) {}
+        send('__PREFIX__call|' + msg + '|' + encodeURIComponent(trace));
     };
-    // Our own nodes and marks on a card, rechecked on every kick: Svelte reuses cards and label nodes by position.
-    // A card with Arizona's «Вызвать за ...» plate or a rented car (negative id, not in the phone) gets no «Вызвать».
-    // Compact view only: the score pill and a mark on the fuel plate, so CSS can hide it.
+    const unloadFor = (it) => {
+        if (state.unload) return;
+        const at = cardAt(it);
+        const v = at && unloadable(at.c);
+        // A chip drawn before the data changed: redraw now instead of a dead click.
+        if (!v) { scheduleKick(); return; }
+        state.unload = { id: v.id, button: null, presses: 0, timer: setTimeout(() => unloadEnd('nopage'), UNLOAD_TIMEOUT) };
+        send('vehicleMenu.loadVehicleInfo|' + v.id);
+    };
+    const chipOf = (cls, icon, text, onClick) => {
+        const chip = el('div', 'vehicle-menu-vehicle-item__label ' + CHIP + ' ' + cls);
+        chip.append(el('i', 'vehicle-menu-vehicle-item__label-icon ' + icon), el('div', 'vehicle-menu-vehicle-item__label-value', text));
+        chip.addEventListener('click', (e) => { e.stopPropagation(); onClick(); });
+        return chip;
+    };
+    // Our nodes and marks on a card, rechecked on every kick: Svelte reuses cards and label nodes by position.
+    // No «Вызвать» next to Arizona's «Вызвать за ...» or on a rented car; a car with «Выгрузить» shows its id in the status pill.
     const syncCard = (c) => {
         const card = c.it.querySelector('.vehicle-menu-vehicle-item');
         if (!card) return;
+        const un = unloadable(c);
+        const on = state.view === 'compact';
         const labels = card.querySelector('.vehicle-menu-vehicle-item__labels');
         if (labels) {
             const values = [...labels.querySelectorAll('.vehicle-menu-vehicle-item__label-value')];
             const native = values.some((v) => norm(v.textContent).indexOf(NATIVE_CALL) === 0);
             const old = labels.querySelector('.' + CALL);
             if (native || (c.id != null && c.id < 0)) { if (old) old.remove(); }
-            else if (!old) {
-                const chip = el('div', 'vehicle-menu-vehicle-item__label ' + CALL);
-                chip.append(el('i', 'vehicle-menu-vehicle-item__label-icon icon-gps'), el('div', 'vehicle-menu-vehicle-item__label-value', T.call));
-                chip.addEventListener('click', (e) => { e.stopPropagation(); callFor(c.it); });
-                labels.appendChild(chip);
-            }
+            else if (!old) labels.appendChild(chipOf(CALL, 'icon-gps', T.call, () => callFor(c.it)));
+            const chip = labels.querySelector('.' + UNLOAD);
+            if (!un) { if (chip) chip.remove(); }
+            else if (!chip) labels.appendChild(chipOf(UNLOAD, 'icon-racing-car', T.unload, () => unloadFor(c.it)));
+            else if (chip !== labels.children[labels.children.length - 1]) labels.appendChild(chip);
         }
-        const on = state.view === 'compact';
         card.querySelectorAll('.vehicle-menu-vehicle-item__label').forEach((l) => {
             toggle(l, FUEL, on && !!l.querySelector('.icon-fuel'));
+            toggle(l, GID, !!un && !!l.querySelector('.icon-id'));
         });
+        const gameId = un && !on ? gameIdOf(un) : null;
+        const name = gameId && card.querySelector('.vehicle-menu-vehicle-item__status-name');
+        let tag = card.querySelector('.' + GID_TAG);
+        if (!name) { if (tag) tag.remove(); }
+        else {
+            if (!tag) tag = el('div', GID_TAG);
+            if (tag.parentNode !== name.parentNode) name.parentNode.appendChild(tag);
+            setText(tag, '\u00b7 ' + gameId); // decoded: · 966
+        }
         let sc = card.querySelector('.' + SCORE);
         if (!on) { if (sc) sc.remove(); return; }
         if (!sc) { sc = el('div', SCORE); card.appendChild(sc); }
@@ -633,7 +721,10 @@ local BOOT_TEMPLATE = [==[
         const st = document.getElementById(STYLE_ID);
         if (st) st.remove();
         document.querySelectorAll('.' + FLEX).forEach((x) => x.classList.remove(FLEX));
-        document.querySelectorAll('.' + CALL).forEach((x) => x.remove());
+        unloadEnd();
+        document.querySelectorAll('.' + CHIP).forEach((x) => x.remove());
+        document.querySelectorAll('.' + GID).forEach((x) => x.classList.remove(GID));
+        document.querySelectorAll('.' + GID_TAG).forEach((x) => x.remove());
         document.querySelectorAll('.' + SCORE).forEach((x) => x.remove());
         document.querySelectorAll('.' + FUEL).forEach((x) => x.classList.remove(FUEL));
         Object.values(VIEW_CLS).forEach((v) => document.querySelectorAll('.' + v).forEach((x) => x.classList.remove(v)));
@@ -642,7 +733,9 @@ local BOOT_TEMPLATE = [==[
         window.__ahCarsPlus = null;
     };
 
-    window.__ahCarsPlus = { version: VERSION, kick, teardown, state };
+    // Lua calls unloadAbort on a chat error line; only one after our press is ours.
+    const unloadAbort = () => { if (state.unload && state.unload.presses) unloadEnd(); };
+    window.__ahCarsPlus = { version: VERSION, kick, teardown, state, unloadAbort };
     kick();
     //endregion
 })();
@@ -654,12 +747,15 @@ local function bootJs()
     for _, name in ipairs(OPTS) do
         js = js:gsub('__' .. name:upper() .. '__', optKey(name))
     end
-    -- Whole-line comments and indentation do not reach the page: evalcef is capped at 32767 bytes.
+    -- Whole-line comments and indentation do not reach the page.
     js = js:gsub('\n[ \t]*//[^\n]*', ''):gsub('\n[ \t]+', '\n')
     return js
 end
 
-local TEARDOWN_JS = "(()=>{try{if(window.__ahCarsPlus)window.__ahCarsPlus.teardown();}catch(e){}})()"
+local function pageCall(method)
+    return '(()=>{try{if(window.__ahCarsPlus)window.__ahCarsPlus.' .. method .. '();}catch(e){}})()'
+end
+local TEARDOWN_JS = pageCall('teardown')
 
 local function evalcef(code)
     -- Code length is written as Int16 -> hard cap of 32767 bytes.
@@ -828,16 +924,27 @@ function sampev.onSendDialogResponse(id, button, item, input)
     trace(('answer id=%s button=%s item=%s input=%s'):format(tostring(id), tostring(button), tostring(item), utf(input)))
 end
 
--- The server refuses a call in chat (green zone, in a car...): no dialog will come, its own line says why.
+local UNLOAD_ABORT_JS = pageCall('unloadAbort')
+local unloadAbort = false -- set by the chat hook, sent from the main loop.
+
+-- The server refuses a call or an unload in chat (green zone, once in 10 seconds...): its own line says why.
 local SERVER_ERROR = cp('[Ошибка]')
 
 function sampev.onServerMessage(color, text)
     trace('chat: ' .. utf(text))
-    if call and call.stage == 'wait' and tostring(text or ''):find(SERVER_ERROR, 1, true) then
+    if not tostring(text or ''):find(SERVER_ERROR, 1, true) then return end
+    if call and call.stage == 'wait' then
         call = nil
         trace('result: server refused')
     end
+    unloadAbort = true
 end
+
+local UNLOAD_FAIL = {
+    nobutton = 'У этой машины нет кнопки «Выгрузить».',
+    nopage = 'Не удалось открыть машину. Попробуйте ещё раз.',
+    noreply = 'Сервер не ответил на «Выгрузить». Проверьте, выгружена ли машина.',
+}
 
 -- Our page messages never reach the server; returns false for them.
 local function handleOutgoing(str)
@@ -846,6 +953,12 @@ local function handleOutgoing(str)
     local callBody = body:match('^call|(.*)$')
     if callBody then
         handleCall(callBody)
+        return false
+    end
+    -- Any unload report is a failure: success needs no message.
+    local reason = body:match('^unload|(.*)$')
+    if reason then
+        notify(UNLOAD_FAIL[reason] or UNLOAD_FAIL.nopage)
         return false
     end
     local name, k = body:match('^(%l+)|([%w_]+)$')
@@ -1013,6 +1126,10 @@ function main()
         flushDialogReply()
         stepCall()
         flushTrace()
+        if unloadAbort then
+            unloadAbort = false
+            evalcef(UNLOAD_ABORT_JS)
+        end
         if os.clock() >= nextInject then
             evalcef(bootJs())
             nextInject = os.clock() + 5
