@@ -1,6 +1,6 @@
 script_name('Cars Plus')
 script_author('ArzHub')
-script_version('1.3.0')
+script_version('1.3.1')
 script_url('https://arzhub.top/hub/cars-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/cars-plus
@@ -345,9 +345,10 @@ local BOOT_TEMPLATE = [==[
         });
     };
     // The phone's «Мой транспорт» order: cars with a game id plate by id, then the rest by id; rented cars (negative id) are not listed.
+    // A car on a rent lot carries two id plates, the serial number before the game id, so look for the number.
     const gameIdOf = (v) => {
-        const l = (v.labels || []).find((x) => x && x.icon === 'icon-id');
-        return l && /^\d+$/.test(String(l.title)) ? String(l.title) : null;
+        const l = (v.labels || []).find((x) => x && x.icon === 'icon-id' && /^\d+$/.test(String(x.title)));
+        return l ? String(l.title) : null;
     };
     const isLoaded = (v) => gameIdOf(v) !== null;
     const phoneOrder = () => {
@@ -779,6 +780,9 @@ end
 local PCARS_TITLE = cp('Мой транспорт')
 local CALL_TIMEOUT = 5 -- seconds to wait for the phone dialog.
 local DIALOG_REPLY_DELAY = 0.1 -- seconds; a dialog is never answered from inside its own hook.
+-- The server cuts a long «Мой транспорт» at 2559 bytes; a shorter text is cut only if it ends in a half row.
+local PHONE_TEXT_MAX = 2559
+local PHONE_TEXT_CUT = 2500
 
 -- nil, or { row, total, loaded, gameId, title, stage = 'start'|'wait', deadline }.
 local call = nil
@@ -893,14 +897,26 @@ function sampev.onShowDialog(id, style, title, button1, button2, text)
     local c = call
     call = nil
     -- Empty rows count as rows (the server's listitem does), only the trailing ones are dropped.
+    local body = text or ''
     local rows = {}
-    for line in ((text or '') .. '\n'):gmatch('([^\n]*)\n') do rows[#rows + 1] = line end
+    for line in (body .. '\n'):gmatch('([^\n]*)\n') do rows[#rows + 1] = line end
     while #rows > 0 and rows[#rows] == '' do rows[#rows] = nil end
+    -- A cut list keeps its first rows in place; its last row is dropped, whole or not.
+    local tabs = function(i) return select(2, (rows[i] or ''):gsub('\t', '')) end
+    local cut = #rows > 1 and #rows < c.total and #body >= PHONE_TEXT_CUT
+        and (#body >= PHONE_TEXT_MAX or tabs(#rows) < tabs(#rows - 1))
+    if cut then rows[#rows] = nil end
     -- Whole shape, not counts: rows with a game id «Name(714)» on top, rows without one below, whatever their mark
     -- («[Не загружено]», «[Гараж дома №745]», ...).
-    local ok = #rows == c.total and c.row < c.total
+    local ok = (cut or #rows == c.total) and c.row < c.total
     for i = 1, ok and #rows or 0 do
         if (rows[i]:find('%(%d+%)') ~= nil) ~= (i <= c.loaded) then ok = false break end
+    end
+    if ok and c.row >= #rows then
+        trace(('result: cut - row %d, the phone shows %d of %d'):format(c.row, #rows, c.total))
+        notify(('В телефоне видно только начало списка (%d из %d), {FFB48A}%s{FFFFFF} в него не попала.')
+            :format(#rows, c.total, c.title))
+        return
     end
     local target = rows[c.row + 1]
     if ok and c.gameId then
