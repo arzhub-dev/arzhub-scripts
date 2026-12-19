@@ -108,7 +108,7 @@
       "id": "crypto-collector",
       "name": "Crypto Collector",
       "filename": "[ArzHub] Crypto Collector.lua",
-      "version": "2.7.1",
+      "version": "2.7.2",
       "path": "scripts/crypto-collector.lua",
       "actual": true,
       "changelog": [
@@ -162,6 +162,13 @@
           "date": "2026-11-08",
           "notes": [
             "Справка ведёт на страницу скрипта на сайте вместо темы на форуме."
+          ]
+        },
+        {
+          "version": "2.7.2",
+          "date": "2026-12-19",
+          "notes": [
+            "Сбор больше не обрывается, если в списке есть дом без подвала, в аренде или где вы жилец: такой дом пропускается, и сбор идёт дальше."
           ]
         }
       ],

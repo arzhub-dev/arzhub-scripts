@@ -1,6 +1,6 @@
 script_name('Crypto Collector')
 script_author('ArzHub')
-script_version('2.7.1')
+script_version('2.7.2')
 script_url('https://arzhub.top/hub/crypto-collector')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/crypto-collector
@@ -237,6 +237,10 @@ local isCollecting = false  -- Card collection mode.
 local cryptoAnalysys = {btc = 0, asc = 0}  -- Crypto collected over the run.
 local isMiningToolActive = false  -- Whether MiningTool was active at startup.
 local expectedDialog = nil  -- Kind of the expected dialog, the guard against a foreign one.
+local flashminerRetry = nil  -- {at, step}: /flashminer sent from main() if the house list has not come back after a refusal.
+local spareListUntil = 0  -- Until this os.clock() one house list we did not ask for is hidden instead of stopping the run.
+local finishDue = false  -- The last house was refused: main() finishes the run, not the chat hook.
+local clickedHouse = nil  -- Index of the house just clicked in the list, until its cards dialog or a refusal comes.
 local isEnablingInHouse = false  -- Card-enabling phase in the current house.
 local enabledCardsCount = 0  -- Cards enabled during the session.
 local houseProfitableCards = 0  -- Cards with profit >= 1 in the current house (ticker total).
@@ -1708,6 +1712,21 @@ function main()
 				debugLog('RESP. отправлено')
 			end
 		end
+		if finishDue then
+			if isEnabled then
+				finishCollection()
+			end
+			finishDue = false
+		end
+		if flashminerRetry and os.clock() >= flashminerRetry.at then
+			local retry = flashminerRetry
+			flashminerRetry = nil
+			if isEnabled and currentHouseIndex == retry.step and expectedDialog == DIALOG_HOUSE_LIST then
+				debugLog('skipHouse: список не открылся, отправляем /flashminer')
+				spareListUntil = os.clock() + 5
+				sampSendChat('/flashminer')
+			end
+		end
 		-- Keep the ticker rows fresh at a one-second cadence like the server: otherwise they age towards showTime and the next sparse update visibly recreates them.
 		if isEnabled and ticker.active and os.clock() - ticker.lastSent >= 1.0 then
 			sendTickerRows()
@@ -1862,6 +1881,11 @@ function finishCollection()
     debugLog(string.format('finishCollection: домов %d, собрано %d BTC / %d ASC', #collectingHouses, cryptoAnalysys.btc, cryptoAnalysys.asc))
     isEnabled = false
     expectedDialog = nil
+    -- Only a finish after the last house was refused still waits for the list the server reopens.
+    if not finishDue then
+        spareListUntil = 0
+    end
+    flashminerRetry, finishDue, clickedHouse = nil, false, nil
     stopTicker()
     local run = writeLastRunFile('success')
  	-- Build the collection summary.
@@ -1912,6 +1936,7 @@ function stopCollection()
 	isCollecting = false
 	isEnablingInHouse = false
 	expectedDialog = nil
+	flashminerRetry, spareListUntil, finishDue, clickedHouse = nil, 0, false, nil
 	stopTicker()
 	writeLastRunFile('fail')
 	currentHouseIndex = 0
@@ -1946,6 +1971,13 @@ function stopCollection()
 	end
 end
 
+-- Step to the next house; returns false when there is none left.
+local function advanceHouse(caller)
+	currentHouseIndex = currentHouseIndex + 1
+	debugLog(caller .. ': переход к дому ' .. currentHouseIndex .. '/' .. #collectingHouses)
+	return currentHouseIndex <= #collectingHouses
+end
+
 -- Move on to the next house.
 local function goToNextHouse(extraDelay)
 	lua_thread.create(function()
@@ -1953,25 +1985,56 @@ local function goToNextHouse(extraDelay)
 			wait(extraDelay)
 		end
 
-		-- Check whether the collection was interrupted.
+		-- Stop if the run was interrupted; otherwise step to the next house, finishing after the last.
 		if not isEnabled then
 			return
 		end
-
-		currentHouseIndex = currentHouseIndex + 1
-		debugLog('goToNextHouse: переход к дому ' .. currentHouseIndex .. '/' .. #collectingHouses)
-
-		if currentHouseIndex > #collectingHouses then
+		if not advanceHouse('goToNextHouse') then
 			finishCollection()
-		else
-			-- Reset the cards slot so the previous house counter does not linger.
-			updateTicker('анализ...')
-			wait(1000)
-			expectedDialog = DIALOG_HOUSE_LIST
-		debugLog('goToNextHouse: отправляем /flashminer, ожидаем список домов')
-			sampSendChat('/flashminer')
+			return
 		end
+
+		-- Reset the cards slot so the previous house counter does not linger.
+		updateTicker('анализ...')
+		wait(1000)
+		expectedDialog = DIALOG_HOUSE_LIST
+		debugLog('goToNextHouse: отправляем /flashminer, ожидаем список домов')
+		sampSendChat('/flashminer')
 	end)
+end
+
+-- Skip a house the server refused: the server usually reopens the house list itself and the next house is picked from it; /flashminer goes only if no list arrives in time.
+local function skipHouse(label)
+	local house = collectingHouses[currentHouseIndex]
+	-- Only a refusal right after a house click brings the house list back; one in the middle of a house (a card action) takes the plain route.
+	local afterHouseClick = house and clickedHouse == currentHouseIndex and expectedDialog == DIALOG_CARDS_LIST
+	if house and not afterHouseClick and not isCollecting and not isEnablingInHouse then
+		debugLog('skipHouse: отказ не к клику по дому и не к карте, пропускаем')
+		return
+	end
+	clickedHouse = nil
+	flashminerRetry = nil
+	if house then
+		house.hasCards = false
+	end
+	isCollecting = false
+	isEnablingInHouse = false
+	updateTicker(label)
+	if not house or not afterHouseClick then
+		goToNextHouse()
+		return
+	end
+	-- The server reopens the list in both cases; after the last house it is hidden and main() finishes the run.
+	if not advanceHouse('skipHouse') then
+		expectedDialog = nil
+		spareListUntil = os.clock() + 2.5
+		finishDue = true
+		return
+	end
+	updateTicker('анализ...')
+	expectedDialog = DIALOG_HOUSE_LIST
+	-- Well past a ping spike: the server reopens the list on the same tick. Sent from main(), a thread born in this hook is a crash risk.
+	flashminerRetry = {at = os.clock() + 2.5, step = currentHouseIndex}
 end
 
 function showCollectionStats()
@@ -2001,6 +2064,7 @@ function startCryptoCollection()
 	houseCollectedCards = 0
 	cryptoAnalysys = {btc = 0, asc = 0}
 	expectedDialog = DIALOG_HOUSE_LIST
+	flashminerRetry, spareListUntil, finishDue, clickedHouse = nil, 0, false, nil
 
 	-- Turn MiningTool off if it is active.
 	if isMiningToolActive then
@@ -2060,13 +2124,7 @@ function sampev.onServerMessage(color,rawText)
 	-- If the house has no basement or is rented out, skip it.
 	if text:find('В этом доме нет подвала с вентиляцией') or text:find('он еще не достроен') or text:find('Пока дом находится в аренде') then
 		debugLog('дом ' .. currentHouseIndex .. ': нет подвала / не достроен / в аренде - пропуск')
-		-- The message can arrive before the house list dialog, while the index is still 0.
-		local house = collectingHouses[currentHouseIndex]
-		if house then
-			house.hasCards = false
-		end
-		updateTicker('пропуск')
-		goToNextHouse()
+		skipHouse('пропуск')
 		return false
 	end
 
@@ -2078,20 +2136,19 @@ function sampev.onServerMessage(color,rawText)
 	-- If the player is a tenant and cannot act, skip this house.
 	if text:find('%[Ошибка%]') and text:find('Жильцы дома не могут совершать такие действия') then
 		debugLog('дом ' .. currentHouseIndex .. ': нет доступа (жилец) - пропуск')
-		local house = collectingHouses[currentHouseIndex]
-		if house then
-			house.hasCards = false
-		end
-		isCollecting = false
-		isEnablingInHouse = false
-		updateTicker('нет доступа')
-		goToNextHouse()
+		skipHouse('нет доступа')
 		return false
 	end
 end
 
 function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 	debugCtx = 'dlg:' .. tostring(id)
+	-- A house list we did not ask for (reopened after the last refused house, or late after the /flashminer retry): hide it, even once the run is over.
+	if os.clock() < spareListUntil and expectedDialog ~= DIALOG_HOUSE_LIST and dialogKind(cyr:decode(rawTitle)) == DIALOG_HOUSE_LIST then
+		spareListUntil = 0
+		debugLog('лишний список домов, скрываем')
+		return false
+	end
 	if not isEnabled then
 		return  -- With auto-collection off, dialogs are none of our business.
 	end
@@ -2180,6 +2237,7 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 				-- Click the first house.
 				expectedDialog = DIALOG_CARDS_LIST
 				updateTicker('анализ...')
+				clickedHouse = 1
 				sampSendDialogResponsed(id, 1, collectingHouses[1].index)
 				return false
 			else
@@ -2192,10 +2250,12 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 			local house = collectingHouses[currentHouseIndex]
 			debugLog('HOUSE_LIST: кликаем на дом ' .. currentHouseIndex .. ' (' .. house.name .. ')')
 			expectedDialog = DIALOG_CARDS_LIST
+			clickedHouse = currentHouseIndex
 			sampSendDialogResponsed(id, 1, house.index)
 			return false
 		end
 	elseif kind == DIALOG_CARDS_LIST then
+		clickedHouse = nil
 		local house = collectingHouses[currentHouseIndex]
 		if not house then
 			-- Index out of sync with the house list: stop instead of erroring inside the handler.
