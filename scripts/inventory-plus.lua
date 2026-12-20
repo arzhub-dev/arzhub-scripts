@@ -1,9 +1,9 @@
 script_name('Inventory Plus')
 script_author('ArzHub')
-script_version('2.8.0')
+script_version('2.9.0')
 script_url('https://arzhub.top/hub/inventory-plus')
 
--- Тема на форуме (актуальная версия, обсуждение): https://www.blast.hk/threads/255785/
+-- Script page (current version, changelog): https://arzhub.top/hub/inventory-plus
 
 local moonloader = require('moonloader')
 local encoding = require('encoding')
@@ -60,10 +60,12 @@ local WAREHOUSE_JS = ([[
             });
         } catch (e) {}
         try { document.querySelectorAll('#' + STYLE_ID).forEach((el) => el.remove()); } catch (e) {}
+        // The plate is reused in place, so an older one would keep the old instance's click handler.
+        try { document.querySelectorAll('#tm-empty-msg, .tm-pad-cell').forEach((el) => el.remove()); } catch (e) {}
         window.__tmInvPlus = null;
     }
 
-    const state = { q: '', locked: false, sorted: false, takeAllRunning: false };
+    const state = { q: '', locked: false, sorted: false, takeAllRunning: false, sellOnly: false, lavkaSide: 0 };
     try { state.sorted = localStorage.getItem(SORT_KEY) === '1'; } catch (e) {} // the sort toggle persists across sessions
     let lastGrid = null;
 
@@ -87,6 +89,9 @@ local WAREHOUSE_JS = ([[
     const TAKE_ALL_TEXT = '\u0417\u0430\u0431\u0440\u0430\u0442\u044C \u0432\u0441\u0451'; // Забрать всё
     const TAKE_TEXT = '\u0417\u0430\u0431\u0440\u0430\u0442\u044C'; // Забрать
     const STOP_TEXT = '\u041E\u0441\u0442\u0430\u043D\u043E\u0432\u0438\u0442\u044C'; // Остановить
+    const SELL_TEXT = '\u0414\u043E\u0441\u0442\u0443\u043F\u043D\u043E \u0434\u043B\u044F \u043F\u0440\u043E\u0434\u0430\u0436\u0438: '; // Доступно для продажи: 
+    const SELL_NONE_TEXT = '\u041D\u0435\u0447\u0435\u0433\u043E \u043F\u0440\u043E\u0434\u0430\u0442\u044C'; // Нечего продать
+    const ALL_ITEMS_TEXT = '\u0412\u0441\u0435 \u0442\u043E\u0432\u0430\u0440\u044B'; // Все товары
     const PH_SEARCH = '\u041F\u041E\u0418\u0421\u041A'; // ПОИСК
     const PH_LOADING = '\u0417\u0410\u0413\u0420\u0423\u0417\u041A\u0410...'; // ЗАГРУЗКА...
     const PH_FAILED = '\u0421\u041F\u0418\u0421\u041E\u041A \u041D\u0415 \u0417\u0410\u0413\u0420\u0423\u0416\u0415\u041D'; // СПИСОК НЕ ЗАГРУЖЕН
@@ -136,45 +141,84 @@ local WAREHOUSE_JS = ([[
         return hoc;
     };
 
-    const clearSynthetic = (gridGrid, keepPlate) => {
+    const clearPads = (gridGrid) => {
         gridGrid.querySelectorAll('.' + PAD_CLASS).forEach((el) => el.remove());
-        if (keepPlate) return;
-        const msg = document.getElementById(PLATE_ID); // the plate lives outside the grid
-        if (msg) msg.remove();
     };
 
-    const isWarehouse = (grid) => {
-        const w = grid.parentElement;
-        return !!(w && w.classList.contains('warehouse__grid'));
+    const wrappedIn = (grid, cls) => !!(grid.parentElement && grid.parentElement.classList.contains(cls));
+    const isWarehouse = (grid) => wrappedIn(grid, 'warehouse__grid');
+    const isLavka = (grid) => wrappedIn(grid, 'shop__grid-wrapper');
+
+    // The sell side of a stall: the red "Продать" tab when it has both sides, else the side Lua read from the packets.
+    const isSellMode = (grid) => {
+        if (!isLavka(grid)) return false;
+        const shop = grid.closest('.shop');
+        const tabs = shop && shop.querySelector('.shop__buttons');
+        if (tabs) return !!tabs.querySelector('.inventory-button--red');
+        return state.lavkaSide === 28;
     };
 
-    const addPlate = (grid, label, onClick) => {
-        const wrapper = grid.parentElement;                       // .shop__grid-wrapper | .warehouse__grid
-        const host = (wrapper && wrapper.parentElement) || grid;  // .shop__grid | .warehouse
+    // On the sell side the server greys out every inventory item this stall won't buy, so the lit ones can be sold.
+    // null when the inventory pane is not in the DOM: unknown, not "nothing to sell".
+    const sellableIds = () => {
+        const inv = document.querySelector('.inventory__main-inventory-wrapper');
+        if (!inv) return null;
+        const ids = new Set();
+        inv.querySelectorAll('img.inventory-item__image').forEach((img) => {
+            const cell = img.closest('.inventory-item');
+            if (cell && cell.classList.contains('inventory-item--blackout')) return;
+            const id = itemId(img);
+            if (id) ids.add(id);
+        });
+        return ids;
+    };
 
-        const msg = document.createElement('div');
-        msg.id = PLATE_ID;
-        msg.style.width = '100%';
-        msg.style.boxSizing = 'border-box';
-        msg.style.padding = gs(8) + ' ' + gs(14) + ' ' + gs(12);
+    // The nearest ancestor that scrolls the grid: the plate goes right below it, so it never scrolls away.
+    const scrollBox = (grid) => {
+        for (let n = grid.parentElement; n && n !== document.body; n = n.parentElement) {
+            const oy = getComputedStyle(n).overflowY;
+            if (oy === 'auto' || oy === 'scroll') return n;
+        }
+        return grid.parentElement;
+    };
 
-        const shopBtn = document.createElement('div');
-        shopBtn.className = 'shop__button';
-
-        const btn = document.createElement('div');
-        btn.className = 'inventory-button inventory-button--default';
-        btn.style.cursor = 'pointer';
-
-        const text = document.createElement('div');
-        text.className = 'inventory-button__text';
-        text.textContent = label;
-
-        btn.addEventListener('click', onClick);
-
-        btn.appendChild(text);
-        shopBtn.appendChild(btn);
-        msg.appendChild(shopBtn);
-        host.insertBefore(msg, wrapper ? wrapper.nextSibling : null);
+    // plate = [label, onClick] or null; onClick null = an inert plate. Updated in place, never rebuilt, so it does
+    // not blink on the 1.5 s tick and a click between mousedown and mouseup always lands on the same node.
+    const setPlate = (grid, plate) => {
+        if (!plate && !document.getElementById(PLATE_ID)) return;
+        // box: .shop__grid or .warehouse__grid; host: .shop or .warehouse.
+        const box = scrollBox(grid);
+        const host = (box && box.parentElement) || grid;
+        let msg = document.getElementById(PLATE_ID);
+        if (msg && (!plate || msg.parentElement !== host)) { msg.remove(); msg = null; }
+        if (!plate) return;
+        if (!msg) {
+            const el = document.createElement('div');
+            el.id = PLATE_ID;
+            el.style.width = '100%';
+            el.style.boxSizing = 'border-box';
+            // A stall's plate sits outside its scrolling grid, so on the right it also covers the grid's padding
+            // and scrollbar (10 + 8, Arizona's CSS; .shop__grid is overflow-y: scroll, the bar is always there).
+            el.style.padding = isLavka(grid)
+                ? gs(3) + ' ' + gs(32) + ' ' + gs(2) + ' ' + gs(14)
+                : gs(8) + ' ' + gs(14) + ' ' + gs(12);
+            const shopBtn = document.createElement('div');
+            shopBtn.className = 'shop__button';
+            const btn = document.createElement('div');
+            btn.className = 'inventory-button inventory-button--default';
+            btn.addEventListener('click', () => { if (el._tmClick) el._tmClick(); });
+            const text = document.createElement('div');
+            text.className = 'inventory-button__text';
+            btn.appendChild(text);
+            shopBtn.appendChild(btn);
+            el.appendChild(shopBtn);
+            host.insertBefore(el, box ? box.nextSibling : null);
+            msg = el;
+        }
+        msg._tmClick = plate[1];
+        msg.querySelector('.inventory-button').style.cursor = plate[1] ? 'pointer' : '';
+        const text = msg.querySelector('.inventory-button__text');
+        if (text.textContent !== plate[0]) text.textContent = plate[0];
     };
 
     const NAME_CLASS = 'tm-item-name';
@@ -267,72 +311,70 @@ local WAREHOUSE_JS = ([[
         const q = state.q.trim();
         const warehouse = isWarehouse(grid);
 
-        // Skip tearing down/rebuilding an already-running take-all plate on every grid mutation - each
-        // successful take mutates the grid and would otherwise replace the button out from under a click.
-        // Checked by label, not just presence, so the initial switch to STOP_TEXT still happens.
-        const existingPlate = document.getElementById(PLATE_ID);
-        const existingPlateText = existingPlate && existingPlate.querySelector('.inventory-button__text');
-        const plateAlreadyRunning = state.takeAllRunning && !!existingPlateText && existingPlateText.textContent === STOP_TEXT;
-        clearSynthetic(gridGrid, plateAlreadyRunning);
+        clearPads(gridGrid);
         const names = window.__invPlusNames;   // may not be loaded yet
         applySort(gridGrid, names);
         const realCells = gridGrid.querySelectorAll('.inventory-item-hoc:not(.' + PAD_CLASS + ')');
 
         realCells.forEach((hoc) => labelItem(hoc, names));   // name banners — always
 
-        // Item ids of the given cells - sent straight to Lua instead of query text, so it never has to redo the
-        // matching itself (Lua's string.lower() is ASCII-only, doesn't fold Cyrillic case the way JS's does).
-        const idsOf = (cells) => {
-            const ids = [];
-            cells.forEach((hoc) => {
-                const img = hoc.querySelector('img.inventory-item__image');
-                const id = img && itemId(img);
-                if (id) ids.push(id);
-            });
-            return ids;
-        };
-
-        if (!q) {
-            realCells.forEach((hoc) => { hoc.style.display = ''; });
-            if (warehouse && !plateAlreadyRunning) addPlate(grid, state.takeAllRunning ? STOP_TEXT : TAKE_ALL_TEXT, () => onTakeAllClick(idsOf(realCells)));
-            return;
-        }
-
+        const sellable = isSellMode(grid) ? sellableIds() : null;
+        const sell = !!sellable;
+        if (!sell) state.sellOnly = false; // left the sell side - the filter goes with it
         const parts = q.toLowerCase().split('%').map((p) => p.trim()).filter(Boolean);
-        if (!parts.length) {
-            realCells.forEach((hoc) => { hoc.style.display = ''; });
-            if (warehouse && !plateAlreadyRunning) addPlate(grid, state.takeAllRunning ? STOP_TEXT : TAKE_ALL_TEXT, () => onTakeAllClick(idsOf(realCells)));
-            return;
-        }
+        const searching = parts.length > 0;
+        const filtering = searching || state.sellOnly;
 
-        let matches = 0;
-        const matchedCells = [];
+        // Item ids go straight to Lua for "Забрать" instead of the query text, so it never redoes the matching
+        // (Lua's string.lower() is ASCII-only, doesn't fold Cyrillic case the way JS's does).
+        const allIds = [];
+        const matchedIds = [];
+        let sellCount = 0;
         realCells.forEach((hoc) => {
+            if (!filtering && !sell && !warehouse) { hoc.style.display = ''; return; }
             const img = hoc.querySelector('img.inventory-item__image');
-            if (!img) { hoc.style.display = 'none'; return; }   // empty slot — hide while searching
-            const id = itemId(img);
-            const nm = (id && names) ? names[id] : null;
-            const nml = nm && nm.toLowerCase();
-            const ok = nml && parts.some((p) => nml.includes(p));
-            hoc.style.display = ok ? '' : 'none';
-            if (ok) { matches++; matchedCells.push(hoc); }
-        });
-
-        const cols = getCols(grid);
-        if (matches === 0) {
-            for (let i = 0; i < cols; i++) gridGrid.appendChild(makePadCell());
-            // Zero matches mid-run just means we cleared the filtered list, not that nothing exists - keep
-            // showing the stop plate instead of "not found" (and don't touch it if already showing it).
-            if (state.takeAllRunning) {
-                if (warehouse && !plateAlreadyRunning) addPlate(grid, STOP_TEXT, () => onTakeAllClick([]));
-            } else {
-                addPlate(grid, NOT_FOUND_TEXT, () => resetSearch());
+            const id = img ? itemId(img) : null;
+            if (id) allIds.push(id);
+            if (sellable && id && sellable.has(id)) sellCount++;
+            if (!filtering) { hoc.style.display = ''; return; }
+            if (!img) { hoc.style.display = 'none'; return; }   // empty slot - hide while filtering
+            let ok = true;
+            if (searching) {
+                const nm = (id && names) ? names[id] : null;
+                const nml = nm && nm.toLowerCase();
+                ok = !!nml && parts.some((p) => nml.includes(p));
             }
-        } else {
-            const pad = (cols - (matches % cols)) % cols;
+            if (ok && state.sellOnly) ok = sellable.has(id);
+            hoc.style.display = ok ? '' : 'none';
+            if (ok) matchedIds.push(id);
+        });
+        const matches = matchedIds.length;
+
+        if (filtering) {
+            const cols = getCols(grid);
+            const pad = matches === 0 ? cols : (cols - (matches % cols)) % cols;
             for (let i = 0; i < pad; i++) gridGrid.appendChild(makePadCell());
-            if (warehouse && !plateAlreadyRunning) addPlate(grid, state.takeAllRunning ? STOP_TEXT : TAKE_TEXT, () => onTakeAllClick(idsOf(matchedCells)));
         }
+
+        let plate = null;
+        if (sell) {
+            if (state.sellOnly) plate = [ALL_ITEMS_TEXT, () => setSellOnly(false)];
+            else if (sellCount > 0) plate = [SELL_TEXT + sellCount, () => setSellOnly(true)];
+            else plate = [SELL_NONE_TEXT, null];
+        } else if (warehouse && (!searching || matches > 0 || state.takeAllRunning)) {
+            // Zero matches mid-run just means we cleared the filtered list, not that nothing exists - keep the stop plate.
+            const ids = searching ? matchedIds : allIds;
+            const label = state.takeAllRunning ? STOP_TEXT : (searching ? TAKE_TEXT : TAKE_ALL_TEXT);
+            plate = [label, () => onTakeAllClick(ids)];
+        } else if (searching && matches === 0) {
+            plate = [NOT_FOUND_TEXT, () => resetSearch()];
+        }
+        setPlate(grid, plate);
+    };
+
+    const setSellOnly = (on) => {
+        state.sellOnly = on;
+        applyFilter();
     };
 
     const resetSearch = () => {
@@ -407,6 +449,7 @@ local WAREHOUSE_JS = ([[
         if (grid !== lastGrid) { // window reopened / tab switched (new grid node) — reset the filter unless the lock keeps it
             lastGrid = grid;
             if (!state.locked) state.q = '';
+            state.sellOnly = false;
         }
 
         let input = grid.querySelector('#' + INPUT_ID);
@@ -604,12 +647,15 @@ local WAREHOUSE_JS = ([[
 
     //region ENGINE - observer/kick loop, dictionary loader, boot
     let obs = null;
-    const OBS_OPTS = { childList: true, subtree: true };
+    // Class changes too: the selected tab's colour and the inventory's blackout mask arrive as class toggles.
+    const OBS_OPTS = { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] };
     const kick = () => {
         const cur = window.__tmInvPlus;
         if (!cur || cur.version !== VERSION) return;
         if (obs) obs.disconnect();
-        try { ensureStyle(); ensureInput(); applyFilter(); try { enhanceDialog(); } catch (e) {} }
+        // Each step on its own: one that throws does not take the others down, and leaves a line in !CEFLOG.txt.
+        const step = (name, f) => { try { f(); } catch (e) { console.log('InvPlus ' + name + ': ' + e); } };
+        try { step('style', ensureStyle); step('input', ensureInput); step('filter', applyFilter); step('dialog', enhanceDialog); }
         finally { if (obs) obs.observe(document.body, OBS_OPTS); }
     };
 
@@ -675,12 +721,22 @@ local WAREHOUSE_JS = ([[
         applyFilter();
     };
 
-    window.__tmInvPlus = { version: VERSION, kick, obs, iv, state, reloadNames, setTakeAllRunning };
+    // Lua tells which side a stall without tabs has, re-sent with every inject.
+    const setLavkaSide = (side) => {
+        if (state.lavkaSide === side) return;
+        state.lavkaSide = side;
+        kick();
+    };
+
+    window.__tmInvPlus = { version: VERSION, kick, obs, iv, state, reloadNames, setTakeAllRunning, setLavkaSide };
     kick();
     loadNames();
     //endregion
 })();
 ]]):gsub('__VERSION__', thisScript().version):gsub('__DICT_MODE__', DICT_MODE)
+    -- Whole-line comments and indentation do not reach the page: evalcef takes at most 32767 bytes.
+    -- Safe while the bootstrap has no multi-line string literals.
+    :gsub('\n[ \t]*//[^\n]*', ''):gsub('\n[ \t]+', '\n')
 
 -- Pinning is native in the game now: stop a pin instance still alive in this CEF context and drop its state.
 local PIN_CLEANUP_JS = [[
@@ -716,14 +772,34 @@ local function evalcef(code, encoded)
     return true
 end
 
+-- Calls a method of the page's window.__tmInvPlus if the bootstrap is there.
+local function callPage(method, arg)
+    evalcef(('(()=>{const p=window.__tmInvPlus;if(p&&p.%s)p.%s(%s);})()'):format(method, method, arg or ''))
+end
+
+-- Which side a stall without tabs has: 13 sells to the player, 28 buys from them. Read from the packets in
+-- onReceivePacket, handed to the page from main() only (never evalcef from a packet hook).
+local lavkaSide = 13
+local lavkaSideSent = nil
+
+local function pushLavkaSide()
+    lavkaSideSent = lavkaSide
+    callPage('setLavkaSide', lavkaSide)
+end
+
+local bootstrapTooBig = false
 local function inject()
-    evalcef(WAREHOUSE_JS)
+    if not evalcef(WAREHOUSE_JS) and not bootstrapTooBig then
+        bootstrapTooBig = true
+        print('bootstrap not sent: ' .. #WAREHOUSE_JS .. ' bytes, evalcef takes at most 32767')
+    end
     evalcef(PIN_CLEANUP_JS)
+    pushLavkaSide() -- a recreated page starts without it
 end
 
 -- The dictionary lives in JS; this forces a re-fetch past every cache.
 local function reloadNames()
-    evalcef("(()=>{if(window.__tmInvPlus&&window.__tmInvPlus.reloadNames)window.__tmInvPlus.reloadNames();})()")
+    callPage('reloadNames')
 end
 
 -- Real outgoing CEF action (sub-command 18, actually sent to the server) - distinct from evalcef's sub-command 17,
@@ -821,8 +897,17 @@ function onReceivePacket(id, bs)
     for _, msg in ipairs(msgs) do
         local data = msg.data
         if data and data.items then
+            local stallSide = data.type == 13 or data.type == 28
+            -- A stall resends each side in full from slot 0 on every open: start that side afresh, so nothing
+            -- an earlier window of the same type left in invBuf reads as this stall's.
+            if stallSide and msg.action == 0 and data.items[1] and data.items[1].slot == 0 then invBuf[data.type] = {} end
             mergeItems(data.type, data.items)
             if msg.action == 0 then lastOpenType = data.type end
+            if stallSide then
+                lavkaSide = (next(invBuf[28] or {}) and not next(invBuf[13] or {})) and 28 or 13
+            elseif msg.action == 0 and data.type ~= 1 then
+                lavkaSide = 13 -- another window opened (a store shares the stall's look): not a buying stall
+            end
         end
     end
 end
@@ -985,8 +1070,7 @@ local takeAllRunning = false
 local takeAllStopRequested = false
 
 local function setTakeAllRunningJS(running)
-    evalcef('(()=>{if(window.__tmInvPlus&&window.__tmInvPlus.setTakeAllRunning)window.__tmInvPlus.setTakeAllRunning('
-        .. (running and 'true' or 'false') .. ');})()')
+    callPage('setTakeAllRunning', running and 'true' or 'false')
 end
 
 -- ids is the set of item ids JS already decided to show (as strings) - matching happens once, in JS, not
@@ -1231,6 +1315,8 @@ function main()
         if os.clock() >= nextInject then
             inject()
             nextInject = os.clock() + 5
+        elseif lavkaSide ~= lavkaSideSent then
+            pushLavkaSide()
         end
         wait(100)
     end

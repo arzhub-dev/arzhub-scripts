@@ -4,7 +4,7 @@
       "id": "inventory-plus",
       "name": "Inventory Plus",
       "filename": "[ArzHub] Inventory Plus.lua",
-      "version": "2.8.0",
+      "version": "2.9.0",
       "path": "scripts/inventory-plus.lua",
       "actual": true,
       "changelog": [
@@ -88,6 +88,15 @@
           "notes": [
             "Обновления скрипта теперь через менеджер ArzHub.",
             "Новый тег в чате: [ArzHub] Inventory Plus."
+          ]
+        },
+        {
+          "version": "2.9.0",
+          "date": "2026-12-20",
+          "notes": [
+            "В лавке со скупкой - кнопка «Доступно для продажи»: оставляет в лавке только то, что вы можете продать.",
+            "«Забрать всё» больше не мигает и срабатывает с первого нажатия.",
+            "Мелкие исправления и доработки."
           ]
         }
       ],
