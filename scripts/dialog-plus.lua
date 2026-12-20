@@ -1,6 +1,6 @@
 script_name('Dialog Plus')
 script_author('ArzHub')
-script_version('1.3.2')
+script_version('1.3.3')
 script_url('https://arzhub.top/hub/dialog-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/dialog-plus
@@ -242,7 +242,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'dialog-plus'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -319,12 +319,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        notify('Обновления - через менеджер: {FFB48A}/hub')
+        notify('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -332,7 +332,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 notify(newVersionText(entry))
             else
-                notify('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                notify('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -366,7 +366,7 @@ function main()
     removeIfExists(thisScript().path .. '.manifest.tmp')
     wait(1500)
 
-    notify('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. В списках пункт выбирается цифрой, повторное нажатие подтверждает.')
+    notify('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. В списках пункт выбирается цифрой, повторное нажатие подтверждает.')
     sampRegisterChatCommand('dpupdate', checkForUpdate)
     checkForUpdateSilently()
 
