@@ -1,6 +1,6 @@
 script_name('Crypto Collector')
 script_author('ArzHub')
-script_version('2.7.2')
+script_version('3.0.0')
 script_url('https://arzhub.top/hub/crypto-collector')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/crypto-collector
@@ -51,6 +51,7 @@ end
 
 local CONFIG_FILE = CONFIG_SUB .. '\\config.ini'
 local DEBUG_TARGETS = {chat = true, log = true, both = true}
+local CHAT_SUMMARY_MODES = {short = true, full = true, off = true}
 local config = {
 	settings = {
 		-- No CEF packets at all: no progress ticker, no popup notifications. Results still go to the chat, so a remote/headless client loses nothing it could have seen.
@@ -67,6 +68,12 @@ local config = {
 		balance_soon = 30,
 		-- House numbers to skip during collection, comma-separated (e.g. "821,456").
 		ignored_houses = '',
+		-- Start /crypto on a timer: every auto_interval_hours after a finished run, auto_retry_minutes after an aborted one or a busy player.
+		auto_collect = false,
+		auto_interval_hours = 4,
+		auto_retry_minutes = 5,
+		-- Per-house summary in the chat after a run: 'full' (every house), 'short' (only houses that need attention, every house without mimgui) or 'off' (the total only).
+		chat_summary = 'full',
 	}
 }
 -- Mirrors of config.settings, kept as plain locals because debugLog reads them on every line.
@@ -79,6 +86,14 @@ local COOLING_SOON = 50          -- Needs servicing soon, %.
 local BALANCE_URGENT = 12000000  -- Top up the account urgently.
 local BALANCE_SOON   = 30000000  -- Top up the account soon.
 local BALANCE_MAX_MLN = 60       -- Electricity account ceiling, millions (the stepper scale).
+local AUTO_INTERVAL_MAX = 24     -- Hours, the upper bound of the auto-collect interval.
+local AUTO_RETRY_MAX = 60        -- Minutes, the upper bound of the auto-collect retry.
+
+--- 'urgent' or 'soon' when the house account needs topping up, nil while it is fine.
+local function balanceLevel(balance)
+	if balance < BALANCE_URGENT then return 'urgent' end
+	if balance < BALANCE_SOON then return 'soon' end
+end
 
 -- Live progress ticker (CEF damageInformer): resending with the same id updates the row in place, and it fades out showTime ms after the last update.
 -- Single row: name = house counter, badge = cards state.
@@ -148,6 +163,10 @@ local function loadConfig()
 	s.cooling_urgent = math.min(s.cooling_urgent, s.cooling_soon)
 	s.balance_urgent = math.min(s.balance_urgent, s.balance_soon)
 	s.ignored_houses = tostring(s.ignored_houses or '')
+	s.auto_collect = asBool(s.auto_collect, false)
+	s.auto_interval_hours = asNumber(s.auto_interval_hours, 4, 1, AUTO_INTERVAL_MAX)
+	s.auto_retry_minutes = asNumber(s.auto_retry_minutes, 5, 1, AUTO_RETRY_MAX)
+	s.chat_summary = CHAT_SUMMARY_MODES[tostring(s.chat_summary)] and s.chat_summary or 'full'
 
 	DEBUG_LEVEL, DEBUG_TARGET = s.debug_level, s.debug_target
 	COOLING_URGENT, COOLING_SOON = s.cooling_urgent, s.cooling_soon
@@ -228,8 +247,8 @@ local function debugLog(message, level, encoded)
 	end
 end
 
--- Auto-collection state.
-local isEnabled = false  -- Profit auto-collection mode.
+-- Collection run state.
+local isEnabled = false  -- A collection run is in progress.
 local collectingHouses = {}  -- Houses to walk through.
 local currentHouseIndex = 0  -- Current house index.
 local currentHouseCollected = {btc = 0, asc = 0}  -- Collected from the current house.
@@ -240,6 +259,7 @@ local expectedDialog = nil  -- Kind of the expected dialog, the guard against a 
 local flashminerRetry = nil  -- {at, step}: /flashminer sent from main() if the house list has not come back after a refusal.
 local spareListUntil = 0  -- Until this os.clock() one house list we did not ask for is hidden instead of stopping the run.
 local finishDue = false  -- The last house was refused: main() finishes the run, not the chat hook.
+local stopDue = nil  -- Reason a hook ended the run (no flash drive, no houses): main() stops it and turns auto-collect off, not the hook.
 local clickedHouse = nil  -- Index of the house just clicked in the list, until its cards dialog or a refusal comes.
 local isEnablingInHouse = false  -- Card-enabling phase in the current house.
 local enabledCardsCount = 0  -- Cards enabled during the session.
@@ -248,6 +268,115 @@ local houseCollectedCards = 0  -- Cards withdrawn in the current house (ticker p
 -- Ticker state: rows are resent every second the way the server does it, while events only change the content.
 local ticker = {active = false, cardsText = '...', lastSent = 0}
 local runStartedAt = 0  -- os.time() when /crypto started, needed for the duration.
+local lastProgressAt = 0  -- os.time() of the start or the last dialog of the run, for the stall watchdog.
+local runId = 0  -- Bumped on every start, so a thread of a stopped run cannot act on the next one.
+local STALL_TIMEOUT = 15  -- Seconds without any dialog before a run counts as aborted.
+
+-- Auto-collect (timer) state. Module level on purpose: main() only ticks it.
+local AUTO_COUNTDOWN = 10       -- Seconds between the chat warning and the start.
+local AUTO_SPAWN_GRACE = 120    -- Seconds after spawning before a start: login and spawn windows come first.
+-- The same sentence in the settings note and on the help tab, built from the constants so it cannot drift.
+local AUTO_TIMING_NOTE = 'Перед стартом в чате отсчёт ' .. AUTO_COUNTDOWN .. ' сек, после входа в игру сбор ждёт ' .. AUTO_SPAWN_GRACE / 60 .. ' мин.'
+local auto = {
+	lastTs = nil,        -- os.time() of the end of the last run, nil when there is none.
+	lastStatus = nil,    -- 'success' | 'fail' of that run.
+	nextAt = 0,          -- os.time() of the next attempt.
+	countdownAt = nil,   -- os.clock() when the countdown ends and the run starts.
+	spawnedAt = nil,     -- os.time() since the player is in game and spawned, nil while not.
+	waitReason = nil,    -- Why the last attempt was put off, for the settings status line.
+}
+
+local function autoIntervalSec()
+	return config.settings.auto_interval_hours * 3600
+end
+
+local function autoRetrySec()
+	return config.settings.auto_retry_minutes * 60
+end
+
+--- Next attempt from the last run: the interval after a finished one, the retry after an aborted one, right away with no history.
+local function recomputeAutoNext()
+	auto.waitReason = nil
+	if not auto.lastTs then
+		auto.nextAt = 0
+	elseif auto.lastStatus == 'success' then
+		auto.nextAt = auto.lastTs + autoIntervalSec()
+	else
+		auto.nextAt = auto.lastTs + autoRetrySec()
+	end
+end
+
+--- "2 ч 14 мин", "5 мин", "40 сек" (raw UTF-8).
+local function formatWait(seconds)
+	seconds = math.max(0, math.floor(seconds))
+	if seconds >= 3600 then
+		local minutes = math.floor(seconds % 3600 / 60)
+		local hours = math.floor(seconds / 3600) .. ' ч'
+		return minutes > 0 and hours .. ' ' .. minutes .. ' мин' or hours
+	end
+	if seconds >= 60 then
+		return math.ceil(seconds / 60) .. ' мин'
+	end
+	return seconds .. ' сек'
+end
+
+--- The one switch behind the checkbox, /crstart and /crstop.
+local function setAutoCollect(on)
+	config.settings.auto_collect = on
+	auto.countdownAt = nil
+	recomputeAutoNext()
+	saveConfig()
+	debugLog('автосбор: ' .. (on and 'включён' or 'выключен'))
+end
+
+--- Why a start cannot happen now, or nil. Second value: whether to defer by the retry - out of game or just spawned is waited out, a busy player or a running collection is deferred. The pause menu is not a blocker on purpose: an AFK player often sits in it.
+local function autoBlocker()
+	if not auto.spawnedAt then return 'вы не в игре', false end
+	if os.time() - auto.spawnedAt < AUTO_SPAWN_GRACE then return 'прошло меньше ' .. formatWait(AUTO_SPAWN_GRACE) .. ' после входа', false end
+	if isEnabled then return 'идёт сбор', true end
+	if sampIsDialogActive() or sampIsChatInputActive() then return 'открыт диалог или чат', true end
+	return nil
+end
+
+--- Note why the start waits; with defer the attempt also moves out by the retry.
+local function holdAuto(reason, defer)
+	auto.waitReason = reason
+	if defer then
+		auto.nextAt = os.time() + autoRetrySec()
+		debugLog('автосбор: отложен (' .. reason .. '), повтор через ' .. formatWait(autoRetrySec()))
+	end
+end
+
+--- One main() tick of the timer: spawn tracking, the readiness check, the countdown, the start. Nothing here runs from a hook.
+local function tickAutoCollect()
+	if sampGetGamestate() == 3 and sampIsLocalPlayerSpawned() then
+		auto.spawnedAt = auto.spawnedAt or os.time()
+	else
+		auto.spawnedAt = nil
+	end
+	if not config.settings.auto_collect then
+		return
+	end
+	-- The same check opens the countdown and closes it: a player who got busy in those seconds is not started on.
+	local countingDown = auto.countdownAt ~= nil
+	if countingDown and os.clock() < auto.countdownAt or not countingDown and os.time() < auto.nextAt then
+		return
+	end
+	auto.countdownAt = nil
+	local reason, defer = autoBlocker()
+	if reason then
+		holdAuto(reason, defer)
+		return
+	end
+	auto.waitReason = nil
+	if countingDown then
+		debugLog('автосбор: старт')
+		startCryptoCollection()
+	else
+		auto.countdownAt = os.clock() + AUTO_COUNTDOWN
+		sampAddChatMessage(tag .. cyr('{FFC870}Автосбор через ' .. formatWait(AUTO_COUNTDOWN) .. '.{FFFFFF} Отключить: {FFC870}/crstop'), -1)
+	end
+end
 
 --- Build one damageInformer row object (texts must be CP1251-encoded).
 ---@param rowId number
@@ -342,6 +471,32 @@ local function readHistory()
 	f:close()
 	return runs
 end
+
+--- Seed the auto-collect timer from the newest parsable run, so it survives a reload, a relog and a game restart. Only the last 3 lines are decoded: a torn last line falls back to the one before it.
+local function loadLastRun()
+	local tail = {}
+	local f = io.open(historyPath(), 'r')
+	if f then
+		for line in f:lines() do
+			if line ~= '' then
+				tail[#tail + 1] = line
+				if #tail > 3 then table.remove(tail, 1) end
+			end
+		end
+		f:close()
+	end
+	auto.lastTs, auto.lastStatus = nil, nil
+	for i = #tail, 1, -1 do
+		local ok, record = pcall(decodeJson, tail[i])
+		if ok and type(record) == 'table' and tonumber(record.ts) then
+			-- A clock that ran ahead when the run was written must not push the timer past the interval.
+			auto.lastTs, auto.lastStatus = math.min(tonumber(record.ts), os.time()), record.status
+			break
+		end
+	end
+	recomputeAutoNext()
+end
+loadLastRun()
 
 --- Append one run, then trim if the file outgrew HISTORY_TRIM_BYTES. Appending cannot corrupt what is already written, which matters in a script that sometimes takes the game down mid-run.
 local function appendHistory(run)
@@ -446,6 +601,8 @@ local function writeLastRunFile(status)
 	-- History first: last-run.json is an outbox the Companion consumes and deletes, while these two are the copies that stay on this machine.
 	appendHistory(run)
 	updateDaily(run)
+	auto.lastTs, auto.lastStatus = run.ts, status
+	recomputeAutoNext()
 
 	-- Per-card detail is for arzhub only: it would bloat history.jsonl, and nothing local reads it.
 	for i, house in ipairs(houses) do
@@ -501,15 +658,15 @@ do
     theme.surface = rgb('1e1f22')    -- window background.
     theme.text = rgb('f2f2f2')
     theme.text2 = rgb('bdbdbd')      -- secondary text.
-    theme.muted = rgb('9a9a9a')      -- hints and captions.
+    theme.muted = rgb('ababab')      -- hints and captions.
     theme.line = white(0.12)         -- borders and separators.
     theme.accent = rgb('ff6a1a')
     theme.accentLight = rgb('ffa31a')
-    theme.accentSoft = rgb('ffb48a') -- text on an accent tint.
-    theme.accentTint = rgb('ff6a1a', 0.16)
+    theme.accentSoft = rgb('ffc870') -- highlighted values and commands.
+    theme.accentTint = rgb('ff6a1a', 0.55)
     theme.ok = rgb('60ca5d')
-    theme.warn = rgb('d9b45c')
-    theme.bad = rgb('dd6b6f')
+    theme.warn = rgb('f2c14a')
+    theme.bad = rgb('ff6b6b')
 
     -- Colours and rounding only: spacing and padding belong to each window and are set after this call.
     function theme.apply()
@@ -535,7 +692,7 @@ do
             ScrollbarGrabHovered = rgb('ff6a1a', 0.6), ScrollbarGrabActive = theme.accent,
             CheckMark = theme.accent, SliderGrab = theme.accent, SliderGrabActive = theme.accentLight,
             Button = white(0.06), ButtonHovered = hover, ButtonActive = press,
-            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = theme.accentTint,
+            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = rgb('ff6a1a', 0.25),
             Separator = theme.line, SeparatorHovered = rgb('ff6a1a', 0.6), SeparatorActive = theme.accent,
             ResizeGrip = white(0.08), ResizeGripHovered = rgb('ff6a1a', 0.6), ResizeGripActive = theme.accent,
             Tab = white(0.06), TabHovered = hover, TabActive = theme.accentTint,
@@ -575,11 +732,11 @@ do
         return pressed
     end
 
-    -- A button with an on state: orange tint and light orange text while on.
+    -- A button with an on state: orange fill and white text while on.
     function theme.toggleButton(label, on, size)
         if on then
             imgui.PushStyleColor(imgui.Col.Button, theme.accentTint)
-            imgui.PushStyleColor(imgui.Col.Text, theme.accentSoft)
+            imgui.PushStyleColor(imgui.Col.Text, theme.text)
         end
         local pressed = button(label, size)
         if on then pop(2) end
@@ -612,6 +769,7 @@ end
 
 	-- Mirrors of the settings for the controls.
 	local uiSilent = imgui.new.bool(false)
+	local uiAuto = imgui.new.bool(false)
 	local uiIgnoreInput = imgui.new.char[8]('')  -- House number to add to the ignore list.
 
 	-- ImGuiTabBarFlags_NoTooltip = 1 << 5: ImGui tabs have a built-in tooltip that merely repeats the tab name. Turn it off.
@@ -751,19 +909,6 @@ end
 		if last == 1 and lastTwo ~= 11 then return one end
 		if last >= 2 and last <= 4 and (lastTwo < 12 or lastTwo > 14) then return few end
 		return many
-	end
-
-	--- "Дом №796" -> icon + 796, or "Дом 796". The № sign is deliberately dropped: it is outside the glyph range of the Cyrillic font and renders as a question mark.
-	local function houseLabel(house)
-		local name = tostring(house.name or '')
-		local number = name:match('(%d+)')
-		if not number then
-			return (name:gsub('№', ''))
-		end
-		if iconsReady then
-			return glyphs.house .. ' ' .. number
-		end
-		return 'Дом ' .. number
 	end
 
 	--- Midnight of the day the timestamp falls into, local time.
@@ -930,17 +1075,32 @@ end
 		return tostring(number)
 	end
 
-	--- Pairs of "icon + number" separated by a plain gap. One tooltip covers the whole group.
+	--- Colour as a signal: a signal value is coloured whole (an empty account too), another zero is muted, any other value is white after a coloured icon.
+	local function drawSignal(icon, value, color, signal)
+		local text = icon ~= '' and icon .. ' ' .. value or value
+		if signal then
+			imgui.TextColored(color, txt(text))
+		elseif tonumber(value) == 0 then
+			imgui.TextDisabled(txt(text))
+		elseif icon == '' then
+			imgui.Text(txt(text))
+		else
+			-- One group, so a tooltip after this call covers the icon as well as the value.
+			imgui.BeginGroup()
+			imgui.TextColored(color, txt(icon))
+			imgui.SameLine(0, 4)
+			imgui.Text(txt(value))
+			imgui.EndGroup()
+		end
+	end
+
+	--- Pairs of "icon + number" separated by a plain gap, the same tooltip over each pair. An item.signal count is a problem only while above zero.
 	local function drawSlots(items, tooltip)
 		for i, item in ipairs(items) do
 			if i > 1 then
 				imgui.SameLine(0, 14)
 			end
-			local text = padNumber(item.value)
-			if item.icon ~= '' then
-				text = item.icon .. ' ' .. text
-			end
-			imgui.TextColored(item.color, txt(text))
+			drawSignal(item.icon, padNumber(item.value), item.color, item.signal and tonumber(item.value) ~= 0)
 			if tooltip and imgui.IsItemHovered() then
 				imgui.SetTooltip(txt(tooltip))
 			end
@@ -1032,11 +1192,24 @@ end
 			totals.urgent = totals.urgent + urgent
 			totals.balance = totals.balance + (tonumber(house.balance) or 0)
 
-			imgui.TextColored(COLOR_HOUSE, txt(houseLabel(house)))
+			-- "Дом №796" -> icon + 796, or "Дом 796". The № sign is deliberately dropped: it is outside the glyph range of the Cyrillic font and renders as a question mark.
+			local name = tostring(house.name or '')
+			local number = name:match('(%d+)')
+			if not number then
+				imgui.Text(txt((name:gsub('№', ''))))
+			elseif iconsReady then
+				drawSignal(glyphs.house, number, COLOR_HOUSE)
+			else
+				imgui.Text(txt('Дом ' .. number))
+			end
 			imgui.NextColumn()
 
-			-- BTC and ASC are labeled on every row: a house can have both.
-			imgui.TextColored(COLOR_GOLD, txt(withIcon('coins', btc .. ' BTC')))
+			-- BTC and ASC are labeled on every row: a house can have both. BTC is gold when collected and muted at zero.
+			if btc > 0 then
+				imgui.TextColored(COLOR_GOLD, txt(withIcon('coins', btc .. ' BTC')))
+			else
+				imgui.TextDisabled(txt(withIcon('coins', '0 BTC')))
+			end
 			if asc > 0 then
 				imgui.SameLine(0, 8)
 				imgui.TextColored(COLOR_WARN, txt(withIcon('coins', asc .. ' ASC')))
@@ -1045,26 +1218,23 @@ end
 
 			drawSlots({
 				{icon = ic('working'), value = tostring(working), color = COLOR_GOOD},
-				{icon = ic('paused'), value = tostring(paused), color = COLOR_BAD},
+				{icon = ic('paused'), value = tostring(paused), color = COLOR_BAD, signal = true},
 			}, string.format('Работают: %d\nНа паузе: %d', working, paused))
 			imgui.NextColumn()
 
 			drawSlots({
 				{icon = ic('fine'), value = tostring(fine), color = COLOR_GOOD},
-				{icon = ic('soon'), value = tostring(soon), color = COLOR_WARN},
-				{icon = ic('urgent'), value = tostring(urgent), color = COLOR_BAD},
+				{icon = ic('soon'), value = tostring(soon), color = COLOR_WARN, signal = true},
+				{icon = ic('urgent'), value = tostring(urgent), color = COLOR_BAD, signal = true},
 			}, string.format('Охлаждение выше %d%%: %d карт\nОт %d%% до %d%%: %d карт\nНиже %d%%: %d карт',
 				COOLING_SOON, fine, COOLING_URGENT, COOLING_SOON, soon, COOLING_URGENT, urgent))
 			imgui.NextColumn()
 
 			local balance = tonumber(house.balance) or 0
-			local balanceColor = COLOR_GOOD
-			if balance < BALANCE_URGENT then
-				balanceColor = COLOR_BAD
-			elseif balance < BALANCE_SOON then
-				balanceColor = COLOR_WARN
-			end
-			imgui.TextColored(balanceColor, txt(withIcon('money', formatMoney(balance))))
+			local level = balanceLevel(balance)
+			local balanceColor = level == 'urgent' and COLOR_BAD or level and COLOR_WARN or COLOR_GOOD
+			-- A healthy account keeps only its icon green, so the collected column stands out.
+			drawSignal(ic('money'), formatMoney(balance), balanceColor, level ~= nil)
 			imgui.NextColumn()
 		end
 
@@ -1083,18 +1253,18 @@ end
 
 			drawSlots({
 				{icon = ic('working'), value = totals.working, color = COLOR_GOOD},
-				{icon = ic('paused'), value = totals.paused, color = COLOR_BAD},
+				{icon = ic('paused'), value = totals.paused, color = COLOR_BAD, signal = true},
 			})
 			imgui.NextColumn()
 
 			drawSlots({
 				{icon = ic('fine'), value = totals.fine, color = COLOR_GOOD},
-				{icon = ic('soon'), value = totals.soon, color = COLOR_WARN},
-				{icon = ic('urgent'), value = totals.urgent, color = COLOR_BAD},
+				{icon = ic('soon'), value = totals.soon, color = COLOR_WARN, signal = true},
+				{icon = ic('urgent'), value = totals.urgent, color = COLOR_BAD, signal = true},
 			})
 			imgui.NextColumn()
 
-			imgui.Text(txt(withIcon('money', formatMoney(totals.balance))))
+			drawSignal(ic('money'), formatMoney(totals.balance), COLOR_GOOD)
 			imgui.NextColumn()
 		end
 
@@ -1224,6 +1394,7 @@ end
 	end
 
 	local DEBUG_LEVEL_NAMES = {[0] = 'Выключена', [1] = 'Обычная', [2] = 'Подробная'}
+	local CHAT_SUMMARY_NAMES = {{'full', 'По всем домам'}, {'short', 'Кратко'}, {'off', 'Выключена'}}
 	local DEBUG_LEVEL_HINTS = {
 		[0] = 'Ничего не пишется.',
 		[1] = 'Пишется ход сбора: дома, карты, ответы на диалоги.',
@@ -1235,12 +1406,54 @@ end
 		{'both', 'везде'},
 	}
 
+	--- One line on what the timer is doing now, for the settings tab.
+	local function autoStatusText()
+		if isEnabled then return 'Идёт сбор.' end
+		if auto.countdownAt then
+			return 'Сбор начнётся через ' .. formatWait(math.ceil(auto.countdownAt - os.clock())) .. '.'
+		end
+		local left = auto.nextAt - os.time()
+		if auto.waitReason then
+			return 'Ждёт: ' .. auto.waitReason .. '.' .. (left > 0 and ' Повтор через ' .. formatWait(left) .. '.' or '')
+		end
+		if left > 0 then
+			return 'Следующий сбор через ' .. formatWait(left) .. '.'
+		end
+		return 'Сбор начнётся, как только вы будете свободны.'
+	end
+
 	local function drawSettingsTab()
 		local s = config.settings
 		local dirty = false
 
+		imgui.TextColored(COLOR_GOLD, txt('Автосбор'))
+		uiAuto[0] = s.auto_collect
+		if imgui.Checkbox(txt('Собирать автоматически'), uiAuto) then
+			setAutoCollect(uiAuto[0])
+		end
+		local value, changed = drawStepper('autoint', s.auto_interval_hours, 1, AUTO_INTERVAL_MAX, 1, 3, ' ч', COLOR_TIME, 'каждые')
+		if changed then
+			s.auto_interval_hours = value
+			dirty = true
+		end
+		local retryChanged
+		value, retryChanged = drawStepper('autoretry', s.auto_retry_minutes, 1, AUTO_RETRY_MAX, 1, 5, ' мин', COLOR_TIME, 'повтор, если вы заняты или сбор прервался')
+		if retryChanged then
+			s.auto_retry_minutes = value
+			dirty = true
+		end
+		-- A new interval or retry applies to the run that already ended.
+		if changed or retryChanged then
+			recomputeAutoNext()
+		end
+		if s.auto_collect then
+			imgui.TextColored(COLOR_GOOD, txt(autoStatusText()))
+		end
+		textNoteWrapped(AUTO_TIMING_NOTE .. ' Команды /crstart и /crstop делают то же самое, /crstop заодно останавливает идущий сбор.')
+		imgui.Separator()
+
 		imgui.TextColored(COLOR_GOLD, txt('Охлаждение карт'))
-		local value, changed = drawStepper('coolurg', s.cooling_urgent, 0, 100, 1, 10, '%', COLOR_BAD, 'срочно обслужить')
+		value, changed = drawStepper('coolurg', s.cooling_urgent, 0, 100, 1, 10, '%', COLOR_BAD, 'срочно обслужить')
 		if changed then
 			s.cooling_urgent = value
 			dirty = true
@@ -1297,6 +1510,17 @@ end
 				uiIgnoreInput[0] = 0
 			end
 		end
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Сводка в чат после сбора'))
+		for i, mode in ipairs(CHAT_SUMMARY_NAMES) do
+			if i > 1 then imgui.SameLine() end
+			if drawToggle(mode[2], s.chat_summary == mode[1], 'sum' .. mode[1]) then
+				s.chat_summary = mode[1]
+				dirty = true
+			end
+		end
+		textNoteWrapped('Кратко - итог и только дома, где пора обслужить карты, пополнить счёт или карты на паузе. Всё по домам - в окне истории.')
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Отладка'))
@@ -1363,6 +1587,9 @@ end
 				os.remove(historyPath())
 				os.remove(dailyPath())
 				loadWindowData()
+				-- Not "no history, start now": that would fire seconds later while this window is still open.
+				auto.lastTs, auto.lastStatus = nil, nil
+				auto.nextAt = os.time() + autoRetrySec()
 			end
 			imgui.SameLine()
 			if imgui.Button(txt('Отмена') .. '###clearno') then
@@ -1376,6 +1603,7 @@ end
 		imgui.TextWrapped(txt('Обходит все ваши дома с майнинг-фермами, забирает накопленную криптовалюту с каждой видеокарты и запускает те карты, что стоят на паузе, если в них осталась охлаждающая жидкость. По окончании пишет итоги в чат и сохраняет прогон в историю.'))
 		textNoteWrapped('Нужна «Флешка майнера»: именно через неё скрипт открывает список домов. Без неё сбор не запустится.')
 		textNoteWrapped('Не заливает охлаждающую жидкость и не пополняет счёт за электроэнергию - только показывает, где это пора сделать.')
+		imgui.TextWrapped(txt('Автосбор (вкладка «Настройки» или /crstart) запускает сбор сам: через заданное число часов после прошлого сбора. Если вы заняты (открыт диалог или чат) или сбор прервался, он пробует снова через несколько минут. ' .. AUTO_TIMING_NOTE .. ' Остановить всё - /crstop.'))
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Страница на сайте'))
@@ -1394,6 +1622,12 @@ end
 		imgui.Text(txt('/crypto'))
 		imgui.SameLine()
 		imgui.TextDisabled(txt('- запустить сбор'))
+		imgui.Text(txt('/crstart'))
+		imgui.SameLine()
+		imgui.TextDisabled(txt('- включить автосбор'))
+		imgui.Text(txt('/crstop'))
+		imgui.SameLine()
+		imgui.TextDisabled(txt('- остановить сбор и автосбор'))
 		imgui.Text(txt('/crstats'))
 		imgui.SameLine()
 		imgui.TextDisabled(txt('- история и это окно'))
@@ -1557,7 +1791,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'crypto-collector'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -1638,12 +1872,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-	return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+	return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
 	if managerRunning() then
-		updateStatus('Обновления - через менеджер: {FFB48A}/hub')
+		updateStatus('Обновления - через менеджер: {FFC870}/hub')
 		return
 	end
 	fetchManifestEntry(
@@ -1651,7 +1885,7 @@ local function checkForUpdate()
 			if isNewer(entry) then
 				updateStatus(newVersionText(entry))
 			else
-				updateStatus('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+				updateStatus('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
 			end
 		end,
 		function()
@@ -1681,16 +1915,18 @@ function main()
 	removeIfExists(thisScript().path .. '.manifest.tmp')
 
 	if hasWindow then
-		sampAddChatMessage(tag .. cyr('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFB48A}/crypto{FFFFFF}. История: {FFB48A}/crstats{FFFFFF}. Настройка: {FFB48A}/crconfig'), -1)
+		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFC870}/crypto{FFFFFF}. История: {FFC870}/crstats{FFFFFF}. Настройка: {FFC870}/crconfig'), -1)
 	else
-		sampAddChatMessage(tag .. cyr('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFB48A}/crypto{FFFFFF}. Статистика: {FFB48A}/crstats'), -1)
-		sampAddChatMessage(tag .. cyr('{C0C0C0}Библиотеки {FFFFFF}mimgui{C0C0C0} нет, поэтому окна не будет.'), -1)
+		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFC870}/crypto{FFFFFF}. Статистика: {FFC870}/crstats'), -1)
+		sampAddChatMessage(tag .. cyr('{D8D8D8}Библиотеки {FFFFFF}mimgui{D8D8D8} нет, поэтому окна не будет.'), -1)
 	end
 	sampRegisterChatCommand('crypto', startCryptoCollection)
 	sampRegisterChatCommand('crconfig', showConfig)
 	sampRegisterChatCommand('crstats', showCollectionStats)
 	sampRegisterChatCommand('crupdate', checkForUpdate)
 	sampRegisterChatCommand('crhelp', showHelp)
+	sampRegisterChatCommand('crstart', startAutoCollect)
+	sampRegisterChatCommand('crstop', stopEverything)
 	-- Old names: never advertised anywhere anymore, kept only for people used to them.
 	sampRegisterChatCommand('cconfig', showConfig)
 	sampRegisterChatCommand('cstats', showCollectionStats)
@@ -1718,6 +1954,17 @@ function main()
 			end
 			finishDue = false
 		end
+		if stopDue then
+			local reason = stopDue
+			stopDue = nil
+			-- Retrying cannot fix either reason, so the timer goes off instead of firing every few minutes; nothing was collected, so no history record.
+			local wasAuto = config.settings.auto_collect
+			if wasAuto then setAutoCollect(false) end
+			stopCollection(false, true)
+			if wasAuto then
+				sampAddChatMessage(tag .. cyr('{FF5555}' .. reason .. ', автосбор выключен.{FFFFFF} Включить снова: {FFC870}/crstart'), -1)
+			end
+		end
 		if flashminerRetry and os.clock() >= flashminerRetry.at then
 			local retry = flashminerRetry
 			flashminerRetry = nil
@@ -1727,6 +1974,14 @@ function main()
 				sampSendChat('/flashminer')
 			end
 		end
+		-- No house list after /flashminer (a CEF window on top, lag, a reconnect): without this the run would wait forever and block the timer.
+		-- No dialog for a while (a CEF window on top, lag, a reconnect into the CEF login): without this the run would wait forever and block the timer.
+		if isEnabled and not finishDue and os.time() - lastProgressAt >= STALL_TIMEOUT then
+			debugLog('нет диалогов ' .. STALL_TIMEOUT .. ' сек, прерываю сбор')
+			-- Before the house list nothing was collected: a retry every few minutes must not flood the history.
+			stopCollection(false, #collectingHouses == 0)
+		end
+		tickAutoCollect()
 		-- Keep the ticker rows fresh at a one-second cadence like the server: otherwise they age towards showTime and the next sparse update visibly recreates them.
 		if isEnabled and ticker.active and os.clock() - ticker.lastSent >= 1.0 then
 			sendTickerRows()
@@ -1758,57 +2013,67 @@ local function buildNotifyParts()
 end
 
 local function printHistoryHint()
-	sampAddChatMessage(tag .. cyr(':bar_chart: {C0C0C0}История всех сборов: {FFB48A}/crstats'), -1)
+	sampAddChatMessage(tag .. cyr(':bar_chart: {D8D8D8}История всех сборов: {FFC870}/crstats'), -1)
 end
 
-local function printHouseStats(run)
+-- Colour as a signal in the chat, as in the window: a zero is muted, a harvest or a problem is coloured, everything else is white.
+local CHAT_MUTED = '{9A9A9A}'
+
+local function chatCount(value, signalColor, suffix)
+	local color = value == 0 and CHAT_MUTED or signalColor or '{FFFFFF}'
+	return color .. value .. (suffix or '') .. '{FFFFFF}'
+end
+
+--- Whether the house needs a visit: paused cards, cooling getting low or a low account.
+local function houseNeedsAttention(house)
+	return house.cards.paused > 0 or house.cards.soon > 0 or house.cards.urgent > 0 or balanceLevel(house.balance) ~= nil
+end
+
+local function printHouseLine(house, showBTC, showASC)
+	local totalCards = house.cards.working + house.cards.paused
+	local parts = {string.format(':u1f3da: {FFFFFF}%s', house.name)}
+	if showBTC then
+		table.insert(parts, ':coin: ' .. chatCount(house.collected.btc, '{FFD700}', ' BTC'))
+	end
+	if showASC then
+		table.insert(parts, ':arz: ' .. chatCount(house.collected.asc, '{FFA500}', ' ASC'))
+	end
+	table.insert(parts, string.format('Карты: :u23fa:%s :u23f8:%s', chatCount(house.cards.working), chatCount(house.cards.paused, '{FF5555}')))
+	table.insert(parts, string.format('Охлаждение: :cool: %s :u1f6a8: %s :sos: %s',
+		chatCount(totalCards - house.cards.soon - house.cards.urgent), chatCount(house.cards.soon, '{FFA500}'), chatCount(house.cards.urgent, '{FF5555}')))
+	local level = balanceLevel(house.balance)
+	local balanceColor = level == 'urgent' and '{FF5555}' or level and '{FFA500}' or '{FFFFFF}'
+	table.insert(parts, balanceColor .. (house.balanceRaw or tostring(house.balance)))
+	sampAddChatMessage(tag .. cyr(table.concat(parts, ' | ')), -1)
+end
+
+--- Per-house lines of a run, or of the given subset of its houses.
+local function printHouseStats(run, houses)
 	local showBTC = run.total.btc > 0
 	local showASC = run.total.asc > 0
-	for _, house in ipairs(run.houses) do
-		local totalCards = house.cards.working + house.cards.paused
-
-		-- Build the collection line.
-		local statusMessage = string.format(':u1f3da: {CE5BFF}%s{FFFFFF}', house.name)
-
-		local collectedParts = {}
-		if showBTC then
-			table.insert(collectedParts, string.format(':coin: {FFD700}%d BTC{FFFFFF}', house.collected.btc))
-		end
-		if showASC then
-			table.insert(collectedParts, string.format(':arz: {FFA500}%d ASC{FFFFFF}', house.collected.asc))
-		end
-		if #collectedParts > 0 then
-			statusMessage = string.format('%s | %s', statusMessage, table.concat(collectedParts, ' | '))
-		end
-
-		-- Add the cards info.
-		statusMessage = string.format('%s | {C0C0C0}Карты: {32CD32}:u23fa:%d {FF5555}:u23f8:%d{FFFFFF}',
-			statusMessage,
-			house.cards.working,
-			house.cards.paused
-		)
-
-		-- Add the cooling info.
-		statusMessage = string.format('%s | {FFB48A}Охлаждение: :cool: {32CD32}%d :u1f6a8: {FFA500}%d :sos: {FF5555}%d{FFFFFF}',
-			statusMessage,
-			(totalCards - house.cards.soon - house.cards.urgent),
-			house.cards.soon,
-			house.cards.urgent
-		)
-
-		-- Add the account balance info.
-		local balanceColor
-		if house.balance < BALANCE_URGENT then
-			balanceColor = '{FF5555}'
-		elseif house.balance < BALANCE_SOON then
-			balanceColor = '{FFA500}'
-		else
-			balanceColor = '{32CD32}'
-		end
-		statusMessage = string.format('%s | %s%s', statusMessage, balanceColor, house.balanceRaw or tostring(house.balance))
-
-		sampAddChatMessage(tag .. cyr(statusMessage), -1)
+	for _, house in ipairs(houses or run.houses) do
+		printHouseLine(house, showBTC, showASC)
 	end
+end
+
+--- The run header with its tail, the house lines by the summary mode and the history hint.
+local function printRunSummary(run, head)
+	local mode = config.settings.chat_summary
+	-- With no window the chat is the only place to see the houses, so 'short' means 'full' there.
+	if mode == 'short' and not hasWindow then mode = 'full' end
+	local houses, tail = nil, ''
+	if mode == 'full' then
+		houses, tail = run.houses, ' Статистика по домам:'
+	elseif mode == 'short' then
+		houses = {}
+		for _, house in ipairs(run.houses) do
+			if houseNeedsAttention(house) then table.insert(houses, house) end
+		end
+		tail = #houses > 0 and ' Требуют внимания:' or ' Все дома в порядке.'
+	end
+	sampAddChatMessage(tag .. cyr(head .. tail), -1)
+	if houses then printHouseStats(run, houses) end
+	printHistoryHint()
 end
 
 --- Last run stats into the chat. Needed when there is no window: without mimgui this is the only way to see them, and it behaves like 2.3.0.
@@ -1821,7 +2086,7 @@ local function printLastRunToChat()
 		end
 	end
 	if not last or type(last.total) ~= 'table' then
-		sampAddChatMessage(tag .. cyr('{C0C0C0}История пуста. Запустите сбор командой {FFB48A}/crypto'), -1)
+		sampAddChatMessage(tag .. cyr('{D8D8D8}История пуста. Запустите сбор командой {FFC870}/crypto'), -1)
 		return
 	end
 
@@ -1832,9 +2097,9 @@ local function printLastRunToChat()
 	if (tonumber(last.total.asc) or 0) > 0 then
 		table.insert(parts, string.format(':arz: {FFA500}%d ASC{FFFFFF}', last.total.asc))
 	end
-	local collected = #parts > 0 and table.concat(parts, ' | ') or '{C0C0C0}ничего{FFFFFF}'
+	local collected = #parts > 0 and table.concat(parts, ' | ') or '{D8D8D8}ничего{FFFFFF}'
 	local interrupted = last.status ~= 'success' and ' {FF5555}Сбор был прерван.{FFFFFF}' or ''
-	sampAddChatMessage(tag .. cyr(string.format(':bar_chart: {FFB48A}Последний сбор (%s).{FFFFFF}%s Собрано: %s',
+	sampAddChatMessage(tag .. cyr(string.format(':bar_chart: {FFC870}Последний сбор (%s).{FFFFFF}%s Собрано: %s',
 		formatDuration(last.duration), interrupted, collected)), -1)
 	printHouseStats(last)
 end
@@ -1842,10 +2107,11 @@ end
 --- Help into the chat - the same text as the window tab, only shorter.
 local function printHelpToChat()
 	sampAddChatMessage(tag .. cyr('{FFD700}Crypto Collector{FFFFFF} собирает криптовалюту со всех домов через Флешку майнера.'), -1)
-	sampAddChatMessage(tag .. cyr('{FFB48A}/crypto{FFFFFF} - запустить сбор, {FFB48A}/crstats{FFFFFF} - статистика последнего сбора, {FFB48A}/crupdate{FFFFFF} - проверить обновления.'), -1)
-	sampAddChatMessage(tag .. cyr('{C0C0C0}Пороги охлаждения и счёта, тихий режим и отладка настраиваются в файле:'), -1)
-	sampAddChatMessage(tag .. cyr('{C0C0C0}' .. configDir() .. '\\config.ini'), -1)
-	sampAddChatMessage(tag .. cyr('{C0C0C0}Окно с историей и настройками появится, если положить {FFFFFF}mimgui{C0C0C0} в moonloader/lib.'), -1)
+	sampAddChatMessage(tag .. cyr('{FFC870}/crypto{FFFFFF} - запустить сбор, {FFC870}/crstats{FFFFFF} - статистика последнего сбора, {FFC870}/crupdate{FFFFFF} - проверить обновления.'), -1)
+	sampAddChatMessage(tag .. cyr('{FFC870}/crstart{FFFFFF} - автосбор раз в несколько часов, {FFC870}/crstop{FFFFFF} - остановить сбор и автосбор.'), -1)
+	sampAddChatMessage(tag .. cyr('{D8D8D8}Пороги охлаждения и счёта, тихий режим и отладка настраиваются в файле:'), -1)
+	sampAddChatMessage(tag .. cyr('{D8D8D8}' .. configDir() .. '\\config.ini'), -1)
+	sampAddChatMessage(tag .. cyr('{D8D8D8}Окно с историей и настройками появится, если положить {FFFFFF}mimgui{D8D8D8} в moonloader/lib.'), -1)
 end
 
 -- Entry points. With no mimgui there is no window, so the commands print into the chat the way 2.3.0 did. /cstats, /cconfig and /chelp still work, unadvertised, for those used to the old names.
@@ -1859,8 +2125,8 @@ end
 
 function showConfig()
 	if not hasWindow then
-		sampAddChatMessage(tag .. cyr('{C0C0C0}Окно требует библиотеку {FFFFFF}mimgui{C0C0C0}, её нет. Настройки правятся в файле:'), -1)
-		sampAddChatMessage(tag .. cyr('{C0C0C0}' .. configDir() .. '\\config.ini'), -1)
+		sampAddChatMessage(tag .. cyr('{D8D8D8}Окно требует библиотеку {FFFFFF}mimgui{D8D8D8}, её нет. Настройки правятся в файле:'), -1)
+		sampAddChatMessage(tag .. cyr('{D8D8D8}' .. configDir() .. '\\config.ini'), -1)
 		return
 	end
 	openWindow('settings')
@@ -1903,18 +2169,18 @@ function finishCollection()
 
     -- Show the notification with a callback that writes into the chat.
     if #notifyParts > 0 then
-        notify('success', 'Crypto Collector', cyr('Автосбор завершён за ' .. durationText .. '! Собрано: ' .. table.concat(notifyParts, ', ')) .. enabledNotifySuffix, 4000, function()
-            local summaryMessage = string.format(':tada: {FFB48A}Автосбор завершён за %s.{FFFFFF} Всего собрано: %s%s. Статистика по домам:', durationText, table.concat(summaryParts, ' | '), enabledSuffix)
-            sampAddChatMessage(tag .. cyr(summaryMessage), -1)
-            printHouseStats(run)
-            printHistoryHint()
+        local head = string.format(':tada: {FFC870}Сбор завершён за %s.{FFFFFF} Всего собрано: %s%s.', durationText, table.concat(summaryParts, ' | '), enabledSuffix)
+        notify('success', 'Crypto Collector', cyr('Сбор завершён за ' .. durationText .. '! Собрано: ' .. table.concat(notifyParts, ', ')) .. enabledNotifySuffix, 4000, function()
+            printRunSummary(run, head)
         end)
     else
-        notify('info', 'Crypto Collector', cyr('Автосбор завершён за ' .. durationText .. '. Ничего не собрано.') .. enabledNotifySuffix, 3000, function()
-            sampAddChatMessage(tag .. cyr(':tada: {FFB48A}Автосбор завершён за ' .. durationText .. '.{FFFFFF} {C0C0C0}Ничего не собрано.{FFFFFF}' .. enabledSuffix .. ' Статистика по домам:'), -1)
-            printHouseStats(run)
-            printHistoryHint()
+        local head = ':tada: {FFC870}Сбор завершён за ' .. durationText .. '.{FFFFFF} {D8D8D8}Ничего не собрано.{FFFFFF}' .. enabledSuffix
+        notify('info', 'Crypto Collector', cyr('Сбор завершён за ' .. durationText .. '. Ничего не собрано.') .. enabledNotifySuffix, 3000, function()
+            printRunSummary(run, head)
         end)
+    end
+    if config.settings.auto_collect then
+        sampAddChatMessage(tag .. cyr('{D8D8D8}Следующий автосбор через ' .. formatWait(autoIntervalSec()) .. '.'), -1)
     end
 
     -- The stats are saved in the file, so the memory can be cleared.
@@ -1929,8 +2195,8 @@ function finishCollection()
     end
 end
 
--- Stop the collection when it is interrupted.
-function stopCollection()
+--- Stop the collection when it is interrupted. quiet: /crstop already said what stopped, so only the collected summary is printed; noRecord: nothing was collected, keep it out of the history.
+function stopCollection(quiet, noRecord)
 	debugLog('stopCollection: дом=' .. currentHouseIndex .. ' isCollecting=' .. tostring(isCollecting) .. ' isEnablingInHouse=' .. tostring(isEnablingInHouse))
 	isEnabled = false
 	isCollecting = false
@@ -1938,7 +2204,11 @@ function stopCollection()
 	expectedDialog = nil
 	flashminerRetry, spareListUntil, finishDue, clickedHouse = nil, 0, false, nil
 	stopTicker()
-	writeLastRunFile('fail')
+	-- A reply still queued for main() would click into a dialog of the stopped run.
+	jsonTimer.isActive = false
+	if not noRecord then
+		writeLastRunFile('fail')
+	end
 	currentHouseIndex = 0
 
 	-- Build the message about what was collected (before the stats are reset).
@@ -1946,9 +2216,14 @@ function stopCollection()
 	local notifyParts = buildNotifyParts()
 
 	-- Show the notification with a callback that writes into the chat.
-	if #notifyParts > 0 then
+	if quiet then
+		if #summaryParts > 0 then
+			sampAddChatMessage(tag .. cyr('Успели собрать: ' .. table.concat(summaryParts, ' | ')), -1)
+			printHistoryHint()
+		end
+	elseif #notifyParts > 0 then
 		notify('error', 'Crypto Collector', cyr('Сбор прерван! Собрано: ' .. table.concat(notifyParts, ', ')), 4000, function()
-			local summaryMessage = string.format(':warning: {FF5555}:warning: Сбор прерван.{FFFFFF} Успели собрать: %s', table.concat(summaryParts, ' | '))
+			local summaryMessage = string.format(':warning: {FF5555}Сбор прерван.{FFFFFF} Успели собрать: %s', table.concat(summaryParts, ' | '))
 			sampAddChatMessage(tag .. cyr(summaryMessage), -1)
 		printHistoryHint()
 		end)
@@ -1957,6 +2232,9 @@ function stopCollection()
 			sampAddChatMessage(tag .. cyr(':warning: {FF5555}Сбор прерван.'), -1)
 		printHistoryHint()
 		end)
+	end
+	if config.settings.auto_collect then
+		sampAddChatMessage(tag .. cyr('{D8D8D8}Повтор через ' .. formatWait(autoRetrySec()) .. '. Отключить: {FFC870}/crstop'), -1)
 	end
 
 	-- Reset all the stats.
@@ -1980,13 +2258,14 @@ end
 
 -- Move on to the next house.
 local function goToNextHouse(extraDelay)
+	local run = runId
 	lua_thread.create(function()
 		if extraDelay then
 			wait(extraDelay)
 		end
 
-		-- Stop if the run was interrupted; otherwise step to the next house, finishing after the last.
-		if not isEnabled then
+		-- Stop if the run was interrupted or replaced; otherwise step to the next house, finishing after the last.
+		if not isEnabled or runId ~= run then
 			return
 		end
 		if not advanceHouse('goToNextHouse') then
@@ -1997,6 +2276,10 @@ local function goToNextHouse(extraDelay)
 		-- Reset the cards slot so the previous house counter does not linger.
 		updateTicker('анализ...')
 		wait(1000)
+		-- /crstop (and maybe a new /crypto) may have come during the pause.
+		if not isEnabled or runId ~= run then
+			return
+		end
 		expectedDialog = DIALOG_HOUSE_LIST
 		debugLog('goToNextHouse: отправляем /flashminer, ожидаем список домов')
 		sampSendChat('/flashminer')
@@ -2037,6 +2320,37 @@ local function skipHouse(label)
 	flashminerRetry = {at = os.clock() + 2.5, step = currentHouseIndex}
 end
 
+--- /crstart: turn the timer on and say when it fires.
+function startAutoCollect()
+	setAutoCollect(true)
+	local left = auto.nextAt - os.time()
+	local when = left > 0 and 'следующий через ' .. formatWait(left) or 'следующий - как только вы будете свободны'
+	sampAddChatMessage(tag .. cyr('{FFC870}Автосбор включён:{FFFFFF} каждые ' .. formatWait(autoIntervalSec()) .. ', ' .. when .. '. Отключить: {FFC870}/crstop'), -1)
+end
+
+--- /crstop: stop the run in progress and the timer, saying which of them was on.
+function stopEverything()
+	local wasRunning, wasAuto = isEnabled, config.settings.auto_collect
+	if wasAuto then
+		setAutoCollect(false)
+	end
+	local back = ' Включить снова: {FFC870}/crstart{FFFFFF} или в {FFC870}/crconfig{FFFFFF}.'
+	local message
+	if wasRunning and wasAuto then
+		message = 'Сбор остановлен. Автосбор тоже выключен.' .. back
+	elseif wasRunning then
+		message = 'Сбор остановлен.'
+	elseif wasAuto then
+		message = 'Автосбор выключен.' .. back
+	else
+		message = '{D8D8D8}Сейчас нечего останавливать.'
+	end
+	sampAddChatMessage(tag .. cyr(message), -1)
+	if wasRunning then
+		stopCollection(true)
+	end
+end
+
 function showCollectionStats()
 	if hasWindow then
 		openWindow('history')
@@ -2050,9 +2364,14 @@ function startCryptoCollection()
 	isMiningToolActive = checkMiningToolActivity()
 	debugLog('startCryptoCollection: MiningTool активен=' .. tostring(isMiningToolActive))
 
-	-- Start the auto-collection.
 	isEnabled = true
 	runStartedAt = os.time()
+	lastProgressAt = runStartedAt
+	runId = runId + 1
+	-- A countdown is moot once a run starts; the retry is a floor in case this run ends without reaching the history.
+	auto.countdownAt = nil
+	auto.nextAt = os.time() + autoRetrySec()
+	stopDue = nil
 	-- Initialize the variables.
 	collectingHouses = {}
 	currentHouseIndex = 0
@@ -2090,7 +2409,7 @@ function sampev.onServerMessage(color,rawText)
 
 	if text:find('У вас нет флешки майнера.') then
 		notify('error', 'Crypto Collector', cyr('Нужна флешка майнера в инвентаре!'), 3000)
-		isEnabled = false
+		isEnabled, stopDue = false, 'Нет флешки майнера'
 		return false
 	end
 
@@ -2150,7 +2469,7 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 		return false
 	end
 	if not isEnabled then
-		return  -- With auto-collection off, dialogs are none of our business.
+		return  -- With no run in progress, dialogs are none of our business.
 	end
 
 	local title = cyr:decode(rawTitle)
@@ -2163,6 +2482,7 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 		stopCollection()
 		return  -- Let the dialog through.
 	end
+	lastProgressAt = os.time()
 
 	local text = cyr:decode(rawText)
 
@@ -2243,7 +2563,9 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 			else
 				-- Error notification.
 				notify('error', 'Crypto Collector', cyr('Дома не найдены!'), 3000)
-				isEnabled = false
+				isEnabled, stopDue = false, 'Дома для сбора не найдены'
+				-- An empty list left on screen would hold every later auto attempt as "dialog open".
+				return false
 			end
 		elseif collectingHouses[currentHouseIndex] then
 			-- Back at the house list - click the next house.
