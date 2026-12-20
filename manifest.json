@@ -285,7 +285,7 @@
       "id": "craft-counter",
       "name": "Craft Counter",
       "filename": "[ArzHub] Craft Counter.lua",
-      "version": "1.5.0",
+      "version": "1.5.1",
       "path": "scripts/craft-counter.lua",
       "actual": true,
       "changelog": [
@@ -345,6 +345,13 @@
           "date": "2026-11-08",
           "notes": [
             "Окна в цветах ArzHub."
+          ]
+        },
+        {
+          "version": "1.5.1",
+          "date": "2026-12-20",
+          "notes": [
+            "Новые цвета: выделение в чате и подсказки в окне истории ярче и лучше читаются поверх игры."
           ]
         }
       ],
