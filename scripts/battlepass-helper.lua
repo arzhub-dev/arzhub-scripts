@@ -1,9 +1,9 @@
 script_name('BattlePass Helper')
 script_author('ArzHub')
-script_version('1.5.0')
+script_version('1.5.1')
 script_url('https://arzhub.top/hub/battlepass-helper')
 
--- Тема на форуме (актуальная версия, обсуждение): https://www.blast.hk/threads/257000/
+-- Script page (current version, changelog): https://arzhub.top/hub/battlepass-helper
 
 local imgui = require 'mimgui'
 local moonloader = require 'moonloader'  -- Needed for moonloader.download_status (the update check).
@@ -34,15 +34,15 @@ do
     theme.surface = rgb('1e1f22')    -- window background.
     theme.text = rgb('f2f2f2')
     theme.text2 = rgb('bdbdbd')      -- secondary text.
-    theme.muted = rgb('9a9a9a')      -- hints and captions.
+    theme.muted = rgb('ababab')      -- hints and captions.
     theme.line = white(0.12)         -- borders and separators.
     theme.accent = rgb('ff6a1a')
     theme.accentLight = rgb('ffa31a')
-    theme.accentSoft = rgb('ffb48a') -- text on an accent tint.
-    theme.accentTint = rgb('ff6a1a', 0.16)
+    theme.accentSoft = rgb('ffc870') -- highlighted values and commands.
+    theme.accentTint = rgb('ff6a1a', 0.55)
     theme.ok = rgb('60ca5d')
-    theme.warn = rgb('d9b45c')
-    theme.bad = rgb('dd6b6f')
+    theme.warn = rgb('f2c14a')
+    theme.bad = rgb('ff6b6b')
 
     -- Colours and rounding only: spacing and padding belong to each window and are set after this call.
     function theme.apply()
@@ -68,7 +68,7 @@ do
             ScrollbarGrabHovered = rgb('ff6a1a', 0.6), ScrollbarGrabActive = theme.accent,
             CheckMark = theme.accent, SliderGrab = theme.accent, SliderGrabActive = theme.accentLight,
             Button = white(0.06), ButtonHovered = hover, ButtonActive = press,
-            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = theme.accentTint,
+            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = rgb('ff6a1a', 0.25),
             Separator = theme.line, SeparatorHovered = rgb('ff6a1a', 0.6), SeparatorActive = theme.accent,
             ResizeGrip = white(0.08), ResizeGripHovered = rgb('ff6a1a', 0.6), ResizeGripActive = theme.accent,
             Tab = white(0.06), TabHovered = hover, TabActive = theme.accentTint,
@@ -108,11 +108,11 @@ do
         return pressed
     end
 
-    -- A button with an on state: orange tint and light orange text while on.
+    -- A button with an on state: orange fill and white text while on.
     function theme.toggleButton(label, on, size)
         if on then
             imgui.PushStyleColor(imgui.Col.Button, theme.accentTint)
-            imgui.PushStyleColor(imgui.Col.Text, theme.accentSoft)
+            imgui.PushStyleColor(imgui.Col.Text, theme.text)
         end
         local pressed = button(label, size)
         if on then pop(2) end
@@ -170,6 +170,8 @@ local COL_DONE = theme.ok
 local COL_DIM = theme.text2
 local COL_MUTED = theme.muted
 local COL_ALERT = theme.bad
+local COL_BAN_HOVER = imgui.ImVec4(COL_ALERT.x, COL_ALERT.y, COL_ALERT.z, 0.35)
+local COL_BAN_ACTIVE = imgui.ImVec4(COL_ALERT.x, COL_ALERT.y, COL_ALERT.z, 0.55)
 local COL_SHADOW = imgui.ImVec4(0.00, 0.00, 0.00, 0.95)
 local COL_BAR = theme.accent
 
@@ -808,8 +810,8 @@ local function renderWindowRow(q, col)
 
     imgui.SameLine(0, BTN_SPACING)
     -- "ban", not a trash can: the quest is not deleted, it stops being shown. Red on hover: this one is for good.
-    imgui.PushStyleColor(imgui.Col.ButtonHovered, theme.rgb('dd6b6f', 0.35))
-    imgui.PushStyleColor(imgui.Col.ButtonActive, theme.rgb('dd6b6f', 0.55))
+    imgui.PushStyleColor(imgui.Col.ButtonHovered, COL_BAN_HOVER)
+    imgui.PushStyleColor(imgui.Col.ButtonActive, COL_BAN_ACTIVE)
     local banned = rowButton(icon('ban', 'X') .. '##bl', false)
     imgui.PopStyleColor(1)
     imgui.PopStyleColor(1)
@@ -1199,7 +1201,7 @@ function onReceivePacket(id, bs)
             if weOpened and os.clock() < refreshDeadline then
                 weOpened = false
                 sendCef('eventPass.exit')
-                chat('Окно выбора пропуска изменилось: поставь {FFB48A}CHOOSER_BP_CARD = '
+                chat('Окно выбора пропуска изменилось: поставь {FFC870}CHOOSER_BP_CARD = '
                     .. (1 - CHOOSER_BP_CARD) .. '{FFFFFF} в начале скрипта')
             end
 
@@ -1279,7 +1281,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'battlepass-helper'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -1356,12 +1358,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        chat('Обновления - через менеджер: {FFB48A}/hub')
+        chat('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -1369,7 +1371,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 chat(newVersionText(entry))
             else
-                chat('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                chat('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -1400,9 +1402,9 @@ function main()
     removeIfExists(thisScript().path .. '.tmp')
     removeIfExists(thisScript().path .. '.manifest.tmp')
 
-    chat('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Список: {FFB48A}/bp'
-        .. '{FFFFFF}. Режим: {FFB48A}' .. keyLabel(config.settings.toggle_key)
-        .. '{FFFFFF}. Обновить: {FFB48A}' .. keyLabel(config.settings.refresh_key))
+    chat('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Список: {FFC870}/bp'
+        .. '{FFFFFF}. Режим: {FFC870}' .. keyLabel(config.settings.toggle_key)
+        .. '{FFFFFF}. Обновить: {FFC870}' .. keyLabel(config.settings.refresh_key))
 
     -- Catalog first: without it a snapshot has nothing to join against.
     if not loadCatalogFromDisk() then
