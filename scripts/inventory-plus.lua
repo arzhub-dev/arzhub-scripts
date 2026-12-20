@@ -1,6 +1,6 @@
 script_name('Inventory Plus')
 script_author('ArzHub')
-script_version('2.9.0')
+script_version('2.9.1')
 script_url('https://arzhub.top/hub/inventory-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/inventory-plus
@@ -1011,13 +1011,13 @@ local UTF8_BOM = '\239\187\191'
 
 local function doExport()
     if not lastOpenType or not invBuf[lastOpenType] then
-        sampAddChatMessage(tag .. cp('Сначала открой шкаф/склад/багажник (или любое другое окно с предметами) и повтори {FFB48A}/ipexport'), -1)
+        sampAddChatMessage(tag .. cp('Сначала открой шкаф/склад/багажник (или любое другое окно с предметами) и повтори {FFC870}/ipexport'), -1)
         return
     end
 
     fetchNamesDict(function(names)
         if not names then
-            sampAddChatMessage(tag .. cp('Не удалось скачать словарь имён (нет сети или таймаут). Повтори {FFB48A}/ipexport{FFFFFF}.'), -1)
+            sampAddChatMessage(tag .. cp('Не удалось скачать словарь имён (нет сети или таймаут). Повтори {FFC870}/ipexport{FFFFFF}.'), -1)
             return
         end
 
@@ -1059,7 +1059,7 @@ local function doExport()
         f:write(UTF8_BOM .. table.concat(lines, '\r\n'))
         f:close()
 
-        sampAddChatMessage(tag .. cp('Экспортировано слотов: ') .. #slots .. cp(' -> {FFB48A}') .. shortPath(fname), -1)
+        sampAddChatMessage(tag .. cp('Экспортировано слотов: ') .. #slots .. cp(' -> {FFC870}') .. shortPath(fname), -1)
     end)
 end
 
@@ -1170,7 +1170,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'inventory-plus'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -1251,12 +1251,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        updateStatus('Обновления - через менеджер: {FFB48A}/hub')
+        updateStatus('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -1264,7 +1264,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 updateStatus(newVersionText(entry))
             else
-                updateStatus('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                updateStatus('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -1303,7 +1303,7 @@ function main()
         checkForUpdate()
     end)
 
-    sampAddChatMessage(tag .. cp('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Поиск и названия - в лавках, шкафах и складах.'), -1)
+    sampAddChatMessage(tag .. cp('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Поиск и названия - в лавках, шкафах и складах.'), -1)
     checkForUpdateSilently()
 
     -- Delay the first inject: CEF starts asynchronously.
