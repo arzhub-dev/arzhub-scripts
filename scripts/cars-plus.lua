@@ -1,6 +1,6 @@
 script_name('Cars Plus')
 script_author('ArzHub')
-script_version('1.3.1')
+script_version('1.3.2')
 script_url('https://arzhub.top/hub/cars-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/cars-plus
@@ -881,7 +881,7 @@ local function stepCall()
         sendCefEvent('launchedApp|29')
         sampSendChat('/phone')
         trace('sent /phone, launchedApp|29, /phone')
-        notify('Вызываю {FFB48A}' .. call.title .. '{FFFFFF}...')
+        notify('Вызываю {FFC870}' .. call.title .. '{FFFFFF}...')
     elseif os.clock() >= call.deadline then
         call = nil
         trace('result: no «Мой транспорт» dialog in ' .. CALL_TIMEOUT .. ' s')
@@ -914,7 +914,7 @@ function sampev.onShowDialog(id, style, title, button1, button2, text)
     end
     if ok and c.row >= #rows then
         trace(('result: cut - row %d, the phone shows %d of %d'):format(c.row, #rows, c.total))
-        notify(('В телефоне видно только начало списка (%d из %d), {FFB48A}%s{FFFFFF} в него не попала.')
+        notify(('В телефоне видно только начало списка (%d из %d), {FFC870}%s{FFFFFF} в него не попала.')
             :format(#rows, c.total, c.title))
         return
     end
@@ -1010,7 +1010,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'cars-plus'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -1087,12 +1087,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        notify('Обновления - через менеджер: {FFB48A}/hub')
+        notify('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -1100,7 +1100,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 notify(newVersionText(entry))
             else
-                notify('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                notify('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -1131,7 +1131,7 @@ function main()
     removeIfExists(thisScript().path .. '.manifest.tmp')
     wait(1500)
 
-    notify('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Список машин в /cars стал удобнее.')
+    notify('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Список машин в /cars стал удобнее.')
     sampRegisterChatCommand('cpupdate', checkForUpdate)
     checkForUpdateSilently()
 
