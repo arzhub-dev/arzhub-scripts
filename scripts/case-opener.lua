@@ -1,9 +1,9 @@
 script_name('Case Opener')
 script_author('ArzHub')
-script_version('2.3.0')
+script_version('2.3.1')
 script_url('https://arzhub.top/hub/case-opener')
 
--- Forum topic (current version, discussion): https://www.blast.hk/threads/257210/
+-- Script page (current version, changelog): https://arzhub.top/hub/case-opener
 
 
 local moonloader = require 'moonloader' -- download_status for the update check.
@@ -34,15 +34,15 @@ do
     theme.surface = rgb('1e1f22')    -- window background.
     theme.text = rgb('f2f2f2')
     theme.text2 = rgb('bdbdbd')      -- secondary text.
-    theme.muted = rgb('9a9a9a')      -- hints and captions.
+    theme.muted = rgb('ababab')      -- hints and captions.
     theme.line = white(0.12)         -- borders and separators.
     theme.accent = rgb('ff6a1a')
     theme.accentLight = rgb('ffa31a')
-    theme.accentSoft = rgb('ffb48a') -- text on an accent tint.
-    theme.accentTint = rgb('ff6a1a', 0.16)
+    theme.accentSoft = rgb('ffc870') -- highlighted values and commands.
+    theme.accentTint = rgb('ff6a1a', 0.55)
     theme.ok = rgb('60ca5d')
-    theme.warn = rgb('d9b45c')
-    theme.bad = rgb('dd6b6f')
+    theme.warn = rgb('f2c14a')
+    theme.bad = rgb('ff6b6b')
 
     -- Colours and rounding only: spacing and padding belong to each window and are set after this call.
     function theme.apply()
@@ -68,7 +68,7 @@ do
             ScrollbarGrabHovered = rgb('ff6a1a', 0.6), ScrollbarGrabActive = theme.accent,
             CheckMark = theme.accent, SliderGrab = theme.accent, SliderGrabActive = theme.accentLight,
             Button = white(0.06), ButtonHovered = hover, ButtonActive = press,
-            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = theme.accentTint,
+            Header = white(0.06), HeaderHovered = white(0.09), HeaderActive = rgb('ff6a1a', 0.25),
             Separator = theme.line, SeparatorHovered = rgb('ff6a1a', 0.6), SeparatorActive = theme.accent,
             ResizeGrip = white(0.08), ResizeGripHovered = rgb('ff6a1a', 0.6), ResizeGripActive = theme.accent,
             Tab = white(0.06), TabHovered = hover, TabActive = theme.accentTint,
@@ -108,11 +108,11 @@ do
         return pressed
     end
 
-    -- A button with an on state: orange tint and light orange text while on.
+    -- A button with an on state: orange fill and white text while on.
     function theme.toggleButton(label, on, size)
         if on then
             imgui.PushStyleColor(imgui.Col.Button, theme.accentTint)
-            imgui.PushStyleColor(imgui.Col.Text, theme.accentSoft)
+            imgui.PushStyleColor(imgui.Col.Text, theme.text)
         end
         local pressed = button(label, size)
         if on then pop(2) end
@@ -2334,7 +2334,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'case-opener'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 -- "2.10.0" -> 2010000, so versions compare numerically.
 local function versionNum(v)
@@ -2411,12 +2411,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        chat('Обновления - через менеджер: {FFB48A}/hub')
+        chat('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -2424,7 +2424,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 chat(newVersionText(entry))
             else
-                chat('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                chat('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -2456,7 +2456,7 @@ function main()
 
     loadAll()
 
-    chat('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. Откройте кейс, панель появится сама. Что выпадало: {FFB48A}/caselogs')
+    chat('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Откройте кейс, панель появится сама. Что выпадало: {FFC870}/caselogs')
 
     -- /caselogs opens the window from anywhere and closes it only when already there.
     local function cmdLog()

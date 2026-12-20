@@ -450,7 +450,7 @@
       "id": "case-opener",
       "name": "Case Opener",
       "filename": "[ArzHub] Case Opener.lua",
-      "version": "2.3.0",
+      "version": "2.3.1",
       "path": "scripts/case-opener.lua",
       "actual": true,
       "changelog": [
@@ -556,6 +556,13 @@
           "date": "2026-11-08",
           "notes": [
             "Окна в цветах ArzHub."
+          ]
+        },
+        {
+          "version": "2.3.1",
+          "date": "2026-12-20",
+          "notes": [
+            "Новые цвета: выделение в чате и подсказки в окне ярче и лучше читаются поверх игры, выбранную вкладку и включённые кнопки видно сразу."
           ]
         }
       ],
