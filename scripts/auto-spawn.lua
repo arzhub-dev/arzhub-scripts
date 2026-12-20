@@ -1,9 +1,9 @@
 script_name('Auto Spawn')
 script_author('ArzHub')
-script_version('1.1.0')
+script_version('1.1.1')
 script_url('https://arzhub.top/hub/auto-spawn')
 
--- Forum topic (current version, discussion): https://www.blast.hk/threads/258154/
+-- Script page (current version, changelog): https://arzhub.top/hub/auto-spawn
 
 local moonloader = require('moonloader')  -- download_status for the update check.
 local encoding = require('encoding')
@@ -390,7 +390,7 @@ local UPDATE_MANIFEST_URL = 'https://arzhub.top/hub/manifest.json'
 local UPDATE_SCRIPT_ID = 'auto-spawn'
 local UPDATE_MANIFEST_TIMEOUT = 10 -- seconds.
 local MANAGER_URL = 'https://arzhub.top/hub'
-local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+local VIA_MANAGER = 'Обновления - через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 
 local function readFile(path)
     local f = io.open(path, 'rb')
@@ -475,12 +475,12 @@ local function isNewer(entry)
 end
 
 local function newVersionText(entry)
-    return 'Вышла {FFB48A}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFB48A}' .. MANAGER_URL
+    return 'Вышла {FFC870}v' .. entry.version .. '{FFFFFF}. Обновить можно через менеджер ArzHub: {FFC870}' .. MANAGER_URL
 end
 
 local function checkForUpdate()
     if managerRunning() then
-        notify('Обновления - через менеджер: {FFB48A}/hub')
+        notify('Обновления - через менеджер: {FFC870}/hub')
         return
     end
     fetchManifestEntry(
@@ -488,7 +488,7 @@ local function checkForUpdate()
             if isNewer(entry) then
                 notify(newVersionText(entry))
             else
-                notify('У вас последняя версия {FFB48A}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
+                notify('У вас последняя версия {FFC870}v' .. thisScript().version .. '{FFFFFF}. ' .. VIA_MANAGER)
             end
         end,
         function()
@@ -519,7 +519,7 @@ function main()
     removeIfExists(thisScript().path .. '.manifest.tmp')
     saveConfig()
     local target = config.settings.target
-    notify('Загружен {FFB48A}v' .. thisScript().version .. '{FFFFFF}. '
+    notify('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. '
         .. (target ~= '' and 'Выбранное место спавна: ' .. target or 'Место спавна не выбрано'))
     sampRegisterChatCommand('asupdate', checkForUpdate)
     checkForUpdateSilently()

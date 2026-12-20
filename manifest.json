@@ -225,7 +225,7 @@
       "id": "auto-spawn",
       "name": "Auto Spawn",
       "filename": "[ArzHub] Auto Spawn.lua",
-      "version": "1.1.0",
+      "version": "1.1.1",
       "path": "scripts/auto-spawn.lua",
       "actual": true,
       "changelog": [
@@ -257,6 +257,13 @@
           "notes": [
             "Обновления скрипта теперь через менеджер ArzHub.",
             "Новый тег в чате: [ArzHub] Auto Spawn."
+          ]
+        },
+        {
+          "version": "1.1.1",
+          "date": "2026-12-20",
+          "notes": [
+            "Выделенные команды и версии в чате стали ярче и лучше читаются поверх игры."
           ]
         }
       ],
