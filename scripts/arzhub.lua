@@ -1,6 +1,6 @@
 script_name('ArzHub')
 script_author('ArzHub')
-script_version('1.0.8')
+script_version('1.0.9')
 script_url('https://arzhub.top/hub')
 
 -- In-game manager for the ArzHub scripts: what is installed, what is out, install, update and remove in one click.
@@ -17,7 +17,7 @@ pcall(ffi.cdef, [[
     int IsIconic(void* hWnd);
 ]])
 
--- The site's orange: the tag in its light end, highlights (versions, commands) in the peach of the window's command chips.
+-- Game palette: the tag in the site's light orange, highlights (versions, commands) in light amber FFC870 that reads over the game.
 local TAG = '{FFA31A}[ArzHub]{FFFFFF}: '
 local UPDATE_SCRIPT_ID = 'arzhub'
 -- The list and stats go to the site; files come from GitHub, then the repository's Russian mirror on GitFlic, then the
@@ -65,26 +65,26 @@ local LEGACY_STATE = {
 
 -- What the player reads, in chat and in the window.
 local TEXT = {
-    loadFirst = 'Загружен {FFB48A}v%s{FFFFFF}',
+    loadFirst = 'Загружен {FFC870}v%s{FFFFFF}',
     -- MonetLoader (Android): there is no Arizona CEF window for the manager.
-    mobileOnly = 'ArzHub пока работает только на ПК-версии игры. Следите за новостями на сайте: {FFB48A}https://arzhub.top/hub',
-    loadUpdated = 'Обновлён до {FFB48A}v%s{FFFFFF}',
-    loadScripts = '. %s: {FFB48A}/hub',
-    loadManager = ', вышла {FFB48A}v%s{FFFFFF}. Обновить: {FFB48A}/hub',
-    loadOpen = '. Открыть: {FFB48A}/hub',
+    mobileOnly = 'ArzHub пока работает только на ПК-версии игры. Следите за новостями на сайте: {FFC870}https://arzhub.top/hub',
+    loadUpdated = 'Обновлён до {FFC870}v%s{FFFFFF}',
+    loadScripts = '. %s: {FFC870}/hub',
+    loadManager = ', вышла {FFC870}v%s{FFFFFF}. Обновить: {FFC870}/hub',
+    loadOpen = '. Открыть: {FFC870}/hub',
     -- A script released lately and not installed, told once: «, новый скрипт X» after updates or the manager, alone as a sentence.
-    loadNewOne = 'новый скрипт {FFB48A}%s{FFFFFF}', loadNewMany = 'новые скрипты {FFB48A}%s{FFFFFF}',
-    loadNewAlone = '. Новый скрипт {FFB48A}%s{FFFFFF}: {FFB48A}/hub', loadNewAloneMany = '. Новые скрипты {FFB48A}%s{FFFFFF}: {FFB48A}/hub',
-    loadManagerNew = ', вышла {FFB48A}v%s{FFFFFF}, %s. Обновить: {FFB48A}/hub',
+    loadNewOne = 'новый скрипт {FFC870}%s{FFFFFF}', loadNewMany = 'новые скрипты {FFC870}%s{FFFFFF}',
+    loadNewAlone = '. Новый скрипт {FFC870}%s{FFFFFF}: {FFC870}/hub', loadNewAloneMany = '. Новые скрипты {FFC870}%s{FFFFFF}: {FFC870}/hub',
+    loadManagerNew = ', вышла {FFC870}v%s{FFFFFF}, %s. Обновить: {FFC870}/hub',
     selfUpdated = 'Менеджер обновлён до %s.',
-    socketFail = 'Не удалось скачать библиотеку LuaSocket для окна. Скачайте архив и распакуйте его в папку moonloader: {FFB48A}' .. URL.socketLib,
+    socketFail = 'Не удалось скачать библиотеку LuaSocket для окна. Скачайте архив и распакуйте его в папку moonloader: {FFC870}' .. URL.socketLib,
     -- Support hears about a breakage; /hub update then delivers the fix to a player whose window cannot open.
-    bootFail = 'Окно не открылось. Попробуйте ещё раз или обновите менеджер: {FFB48A}/hub update{FFFFFF}. Не помогает - напишите: {FFB48A}' .. URL.support,
-    updateStart = 'Скачиваю {FFB48A}v%s{FFFFFF}...',
-    updateNone = 'У менеджера последняя версия {FFB48A}v%s{FFFFFF}.',
+    bootFail = 'Окно не открылось. Попробуйте ещё раз или обновите менеджер: {FFC870}/hub update{FFFFFF}. Не помогает - напишите: {FFC870}' .. URL.support,
+    updateStart = 'Скачиваю {FFC870}v%s{FFFFFF}...',
+    updateNone = 'У менеджера последняя версия {FFC870}v%s{FFFFFF}.',
     updateOffline = 'Не удалось проверить обновления, повторите через пару минут.',
     updateBusy = 'Менеджер уже обновляется.',
-    help = 'Команды: {FFB48A}/hub{FFFFFF} - окно, {FFB48A}/hub update{FFFFFF} - обновить менеджер.',
+    help = 'Команды: {FFC870}/hub{FFFFFF} - окно, {FFC870}/hub update{FFFFFF} - обновить менеджер.',
     portsBusy = 'Окну нужен свободный порт ' .. PORT_FIRST .. '-' .. PORT_LAST .. ', а все заняты другими программами.',
     -- Result lines in the window.
     okInstall = 'Установлено, скрипт запущен.',
@@ -550,7 +550,7 @@ end
 
 -- «Доступно обновление для 1 скрипта», «Доступны обновления для 3 скриптов», «… для 21 скрипта».
 local function updatesFor(n)
-    local count = '{FFB48A}' .. n .. '{FFFFFF}'
+    local count = '{FFC870}' .. n .. '{FFFFFF}'
     if n == 1 then return 'Доступно обновление для ' .. count .. ' скрипта' end
     local one = n % 10 == 1 and n % 100 ~= 11
     return 'Доступны обновления для ' .. count .. (one and ' скрипта' or ' скриптов')
