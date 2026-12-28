@@ -4,7 +4,7 @@
       "id": "inventory-plus",
       "name": "Inventory Plus",
       "filename": "[ArzHub] Inventory Plus.lua",
-      "version": "2.9.1",
+      "version": "2.9.2",
       "path": "scripts/inventory-plus.lua",
       "actual": true,
       "changelog": [
@@ -104,6 +104,13 @@
           "date": "2026-12-20",
           "notes": [
             "Выделенные команды и версии в чате стали ярче и лучше читаются поверх игры."
+          ]
+        },
+        {
+          "version": "2.9.2",
+          "date": "2026-12-28",
+          "notes": [
+            "В игре появился свой поиск в лавке, и поля задвоились: теперь снова одно, с сортировкой и поиском через %."
           ]
         }
       ],

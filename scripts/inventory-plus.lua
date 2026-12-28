@@ -1,6 +1,6 @@
 script_name('Inventory Plus')
 script_author('ArzHub')
-script_version('2.9.1')
+script_version('2.9.2')
 script_url('https://arzhub.top/hub/inventory-plus')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/inventory-plus
@@ -443,6 +443,21 @@ local WAREHOUSE_JS = ([[
         if (nm && nm.textContent !== hint) nm.textContent = hint;
     };
 
+    // The game has its own search field in a stall. Ours does more, so theirs is hidden once ours works:
+    // without the name list (still loading, stalled or failed) theirs stands in.
+    const syncNative = (grid) => {
+        if (!isLavka(grid)) return;
+        const field = grid.querySelector('.inventory-search__search-field:not(#' + INPUT_ID + ')');
+        const wrap = field && field.closest('.inventory-search');
+        if (!wrap) return;
+        const hide = !!window.__invPlusNames;
+        wrap.style.display = hide ? 'none' : '';
+        if (hide && field.value) { // a query left in a hidden field would keep filtering the stall
+            field.value = '';
+            field.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+    };
+
     const ensureInput = () => {
         const grid = getGrid();
         if (!grid) return;
@@ -451,6 +466,7 @@ local WAREHOUSE_JS = ([[
             if (!state.locked) state.q = '';
             state.sellOnly = false;
         }
+        syncNative(grid);
 
         let input = grid.querySelector('#' + INPUT_ID);
         if (!input) {
