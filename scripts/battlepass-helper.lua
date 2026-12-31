@@ -1,6 +1,6 @@
 script_name('BattlePass Helper')
 script_author('ArzHub')
-script_version('1.5.1')
+script_version('1.5.2')
 script_url('https://arzhub.top/hub/battlepass-helper')
 
 -- Script page (current version, changelog): https://arzhub.top/hub/battlepass-helper
@@ -126,7 +126,9 @@ end
 -- =========================================================================
 
 local TAG = '{FFA31A}[ArzHub] BattlePass Helper{FFFFFF}: '
-local API_URL = 'https://server-api.arizona.games/client/json/table/get?project=arizona&server=1&key=bp_mission_default'
+local API_QUERY = '/client/json/table/get?project=arizona&server=1&key=bp_mission_default'
+-- The game's own hosts for this table: the main one sits behind Cloudflare, which some providers cut, the reserve does not.
+local API_HOSTS = { 'server-api.arizona.games', 'server-api.azgames-cdn.ru' }
 
 -- inicfg wants a path relative to moonloader/config, io and createDirectory want an absolute one, so both are built from the same piece.
 local CFG_SUB = 'ArzHub/battlepass-helper'
@@ -191,6 +193,7 @@ local listDirty = true
 local bp = { level = 0, exp = 0, maxExp = 0, resetAt = 0, seasonEnd = 0 }
 local snapshotAt = nil -- os.time() when the last progress snapshot arrived.
 
+local catalogWanted = false -- set by the packet hook, picked up by the main loop: a thread born in a hook crashes lua51.dll.
 local lastProgress = nil -- last raw snapshot, re-applied after a catalog reload.
 local weOpened = false -- true while our own refresh is in flight.
 local refreshDeadline = 0
@@ -349,14 +352,17 @@ local function applyCatalog(body)
     local ok, list = pcall(decodeJson, body)
     if not ok or type(list) ~= 'table' or #list == 0 then return false end
 
-    catalog, catalogCount = {}, 0
+    -- The working catalog is replaced only by a usable one.
+    local byId, count = {}, 0
     for _, item in ipairs(list) do
-        if item.id then
-            catalog[item.id] = item
-            catalogCount = catalogCount + 1
+        if type(item) == 'table' and item.id then
+            byId[item.id] = item
+            count = count + 1
         end
     end
-    return catalogCount > 0
+    if count == 0 then return false end
+    catalog, catalogCount = byId, count
+    return true
 end
 
 local function saveCatalog(body)
@@ -375,56 +381,65 @@ end
 -- Runs the request in a separate thread: ssl.https blocks.
 local function httpRunner()
     return effil.thread(function(url)
-        local https = require 'ssl.https'
-        local ok, body, code = pcall(https.request, url)
+        -- An error outside pcall would leave the caller waiting for a result forever.
+        local ok, body, code = pcall(function()
+            local https = require 'ssl.https'
+            https.TIMEOUT = 15 -- seconds per socket operation; the default 60 is too long to wait for the reserve host.
+            return https.request(url)
+        end)
         if not ok then return { false, tostring(body) } end
-        if code ~= 200 then return { false, 'HTTP ' .. tostring(code) } end
+        -- A number is the server's status, anything else is a socket error such as 'closed'.
+        if code ~= 200 then return { false, (tonumber(code) and 'HTTP ' or '') .. tostring(code) } end
         return { true, body }
     end)
 end
 
-local function downloadCatalog(onDone)
+-- Asks one host and applies its catalog. Returns the raw body, or nil and the reason. Yields.
+local function fetchCatalog(host)
+    local ok, thread = pcall(httpRunner(), 'https://' .. host .. API_QUERY)
+    if not ok then return nil, 'thread did not start: ' .. tostring(thread) end
+
+    local r = thread:get(0)
+    while not r do
+        wait(0)
+        r = thread:get(0)
+    end
+    thread:cancel(0)
+
+    -- Every read of an effil table copies the value, and the body is some 270 KB.
+    local success, result = r[1], r[2]
+    if not success then return nil, result end
+    if not applyCatalog(result) then return nil, 'unreadable answer' end
+    return result
+end
+
+local function downloadCatalog()
     if catalogLoading then return end
     catalogLoading = true
     catalogError = nil
 
-    local ok, thread = pcall(httpRunner(), API_URL)
-    if not ok then
-        catalogLoading = false
-        catalogError = 'не удалось запустить поток'
-        return
-    end
-
     lua_thread.create(function()
-        local r = thread:get(0)
-        while not r do
-            r = thread:get(0)
-            wait(0)
+        local body, reason
+        for _, host in ipairs(API_HOSTS) do
+            body, reason = fetchCatalog(host)
+            if body then break end
+            -- Printed as is: a system message may hold bytes that are not UTF-8.
+            print('catalog download failed, ' .. host .. ': ' .. reason)
         end
-        thread:cancel(0)
         catalogLoading = false
 
-        if not r[1] then
-            catalogError = tostring(r[2])
+        if not body then
+            catalogError = 'попробуй включить или выключить VPN, причина в moonloader.log'
             chat('Каталог не скачался: ' .. catalogError)
             return
         end
-        if not applyCatalog(r[2]) then
-            catalogError = 'ответ не разобрался'
-            chat('Каталог не разобрался')
-            return
-        end
 
-        saveCatalog(r[2])
+        saveCatalog(body)
         listDirty = true
         chat('Каталог обновлён: ' .. catalogCount .. ' заданий')
 
-        if onDone then
-            onDone()
-        elseif lastProgress then
-            -- Rebuild the list from the snapshot we already have: no need to open the pass again just because the catalog changed.
-            applyProgress(lastProgress)
-        end
+        -- Rebuild the list from the snapshot we already have: no need to open the pass again just because the catalog changed.
+        if lastProgress then applyProgress(lastProgress) end
     end)
 end
 
@@ -1223,11 +1238,12 @@ function onReceivePacket(id, bs)
             local ok, list = pcall(decodeJson, '[' .. tostring(inner) .. ']')
             if ok and type(list) == 'table' then
                 if catalogCount == 0 then
-                    -- No catalog yet: fetch it, then apply the same snapshot.
-                    downloadCatalog(function() applyProgress(list) end)
+                    -- No catalog yet: keep the snapshot, the download applies it, also one that is already running.
+                    lastProgress = list
+                    catalogWanted = true
                 elseif applyProgress(list) then
                     chat('Появились незнакомые задания, качаю каталог заново')
-                    downloadCatalog(function() applyProgress(list) end)
+                    catalogWanted = true
                 end
             end
 
@@ -1436,6 +1452,11 @@ function main()
 
     while true do
         wait(0)
+
+        if catalogWanted then
+            catalogWanted = false
+            downloadCatalog()
+        end
 
         -- A press already spent on a binding stays swallowed until the key is physically released, otherwise it fires the hotkey it just became.
         if bindHeld and not isKeyDown(bindHeld) then bindHeld = nil end
