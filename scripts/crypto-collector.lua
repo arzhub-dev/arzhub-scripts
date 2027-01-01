@@ -1,9 +1,7 @@
 script_name('Crypto Collector')
 script_author('ArzHub')
-script_version('3.0.0')
+script_version('4.0.0')
 script_url('https://arzhub.top/hub/crypto-collector')
-
--- Script page (current version, changelog): https://arzhub.top/hub/crypto-collector
 
 local sampev = require("samp.events")
 local inicfg = require('inicfg')
@@ -68,12 +66,16 @@ local config = {
 		balance_soon = 30,
 		-- House numbers to skip during collection, comma-separated (e.g. "821,456").
 		ignored_houses = '',
-		-- Start /crypto on a timer: every auto_interval_hours after a finished run, auto_retry_minutes after an aborted one or a busy player.
+		-- Start a run on a timer: every auto_interval_hours after a finished run, auto_retry_minutes after an aborted one or a busy player.
 		auto_collect = false,
 		auto_interval_hours = 4,
 		auto_retry_minutes = 5,
 		-- Per-house summary in the chat after a run: 'full' (every house), 'short' (only houses that need attention, every house without mimgui) or 'off' (the total only).
 		chat_summary = 'full',
+		-- Results to the player's own Telegram bot.
+		telegram = false,
+		telegram_token = '',
+		telegram_chat = '',
 	}
 }
 -- Mirrors of config.settings, kept as plain locals because debugLog reads them on every line.
@@ -167,6 +169,11 @@ local function loadConfig()
 	s.auto_interval_hours = asNumber(s.auto_interval_hours, 4, 1, AUTO_INTERVAL_MAX)
 	s.auto_retry_minutes = asNumber(s.auto_retry_minutes, 5, 1, AUTO_RETRY_MAX)
 	s.chat_summary = CHAT_SUMMARY_MODES[tostring(s.chat_summary)] and s.chat_summary or 'full'
+
+	s.telegram = asBool(s.telegram, false)
+	s.telegram_token = tostring(s.telegram_token or '')
+	-- inicfg hands digits back as a number; a long group id must not turn into 1e+15.
+	s.telegram_chat = type(s.telegram_chat) == 'number' and string.format('%.0f', s.telegram_chat) or tostring(s.telegram_chat or '')
 
 	DEBUG_LEVEL, DEBUG_TARGET = s.debug_level, s.debug_target
 	COOLING_URGENT, COOLING_SOON = s.cooling_urgent, s.cooling_soon
@@ -266,8 +273,8 @@ local enabledCardsCount = 0  -- Cards enabled during the session.
 local houseProfitableCards = 0  -- Cards with profit >= 1 in the current house (ticker total).
 local houseCollectedCards = 0  -- Cards withdrawn in the current house (ticker progress).
 -- Ticker state: rows are resent every second the way the server does it, while events only change the content.
-local ticker = {active = false, cardsText = '...', lastSent = 0}
-local runStartedAt = 0  -- os.time() when /crypto started, needed for the duration.
+local ticker = {active = false, cardsText = '...', lastSent = 0, pay = nil}  -- pay: {name, badge, last} of an electricity top-up instead of the collection.
+local runStartedAt = 0  -- os.time() when the run started, needed for the duration.
 local lastProgressAt = 0  -- os.time() of the start or the last dialog of the run, for the stall watchdog.
 local runId = 0  -- Bumped on every start, so a thread of a stopped run cannot act on the next one.
 local STALL_TIMEOUT = 15  -- Seconds without any dialog before a run counts as aborted.
@@ -284,6 +291,7 @@ local auto = {
 	countdownAt = nil,   -- os.clock() when the countdown ends and the run starts.
 	spawnedAt = nil,     -- os.time() since the player is in game and spawned, nil while not.
 	waitReason = nil,    -- Why the last attempt was put off, for the settings status line.
+	paying = nil,        -- Whether an electricity top-up is going on, set next to it.
 }
 
 local function autoIntervalSec()
@@ -320,10 +328,11 @@ local function formatWait(seconds)
 	return seconds .. ' сек'
 end
 
---- The one switch behind the checkbox, /crstart and /crstop.
+--- The one switch behind the checkbox, /crauto and /crstop.
 local function setAutoCollect(on)
 	config.settings.auto_collect = on
 	auto.countdownAt = nil
+	auto.failing = false
 	recomputeAutoNext()
 	saveConfig()
 	debugLog('автосбор: ' .. (on and 'включён' or 'выключен'))
@@ -334,6 +343,8 @@ local function autoBlocker()
 	if not auto.spawnedAt then return 'вы не в игре', false end
 	if os.time() - auto.spawnedAt < AUTO_SPAWN_GRACE then return 'прошло меньше ' .. formatWait(AUTO_SPAWN_GRACE) .. ' после входа', false end
 	if isEnabled then return 'идёт сбор', true end
+	if auto.paying() then return 'идёт пополнение', true end
+	if auto.calling() then return 'узнаю курс в банке', false end
 	if sampIsDialogActive() or sampIsChatInputActive() then return 'открыт диалог или чат', true end
 	return nil
 end
@@ -400,18 +411,23 @@ local function sendTickerRows(showTime)
 	if config.settings.silent then
 		return
 	end
-	local name = #collectingHouses > 0
-		and string.format('Дом %d/%d · %s', currentHouseIndex, #collectingHouses, ticker.cardsText)
-		or 'Поиск домов...'
-	local collectedParts = {}
-	if cryptoAnalysys.btc > 0 then
-		table.insert(collectedParts, '+' .. cryptoAnalysys.btc .. ' BTC')
+	local name, badge
+	if ticker.pay then
+		name, badge = ticker.pay.name, ticker.pay.badge
+	else
+		name = #collectingHouses > 0
+			and string.format('Дом %d/%d · %s', currentHouseIndex, #collectingHouses, ticker.cardsText)
+			or 'Поиск домов...'
+		local collectedParts = {}
+		if cryptoAnalysys.btc > 0 then
+			table.insert(collectedParts, '+' .. cryptoAnalysys.btc .. ' BTC')
+		end
+		if cryptoAnalysys.asc > 0 then
+			table.insert(collectedParts, '+' .. cryptoAnalysys.asc .. ' ASC')
+		end
+		-- No badge at all until something is collected.
+		badge = #collectedParts > 0 and 'всего ' .. table.concat(collectedParts, ' ') or ''
 	end
-	if cryptoAnalysys.asc > 0 then
-		table.insert(collectedParts, '+' .. cryptoAnalysys.asc .. ' ASC')
-	end
-	-- No badge at all until something is collected.
-	local badge = #collectedParts > 0 and 'всего ' .. table.concat(collectedParts, ' ') or ''
 	if badge ~= '' then
 		name = name .. ' ·'
 	end
@@ -448,8 +464,34 @@ local function historyPath()
 	return configDir() .. '\\history.jsonl'
 end
 
-local function dailyPath()
+-- The per-day totals: amounts are gathered in memory, main() writes them.
+local daily = {
+	SAVE_DELAY = 5,  -- Seconds between the first gathered amount and the write: a top-up credits dozens of payments in a row.
+	pending = {},    -- Day key -> amounts by field, not in the file yet.
+	saveAt = nil,    -- os.clock() of the next write.
+	onSaved = nil,   -- Set by the window: gets the new totals and whether a collection is among them.
+	latest = {btcRate = true, ascRate = true, rateAt = true},  -- Fields where a new value replaces the old one, the rest add up.
+}
+
+function daily.path()
 	return configDir() .. '\\daily.json'
+end
+
+--- Every day of the file, an empty table when there is none yet.
+---@return table|nil days nil when the file is there but cannot be read now
+function daily.read()
+	local path = daily.path()
+	if not doesFileExist(path) then
+		if not doesFileExist(path .. '.tmp') then return {} end
+		-- A write that stopped between the remove and the rename: the whole file is in .tmp.
+		if not os.rename(path .. '.tmp', path) then return nil end
+	end
+	local content = readFile(path)
+	if not content then return nil end
+	local ok, decoded = pcall(decodeJson, content)
+	if ok and type(decoded) == 'table' then return decoded end
+	-- Broken: kept aside, the totals start anew.
+	return os.rename(path, path .. '.broken-' .. os.time()) and {} or nil
 end
 
 --- Read the run history, skipping unparsable lines. A hard crash can leave the last line torn, and that must cost one record rather than the whole file. Oldest first.
@@ -534,38 +576,67 @@ local function appendHistory(run)
 	debugLog(string.format('appendHistory: история обрезана, осталось %d записей', #kept))
 end
 
---- Add the run to the per-day totals. The day is local time on purpose: the player thinks in their own day, not in UTC.
-local function updateDaily(run)
-	local daily = {}
-	local content = readFile(dailyPath())
-	if content then
-		local ok, decoded = pcall(decodeJson, content)
-		if ok and type(decoded) == 'table' then
-			daily = decoded
-		end
+function daily.merge(into, amounts)
+	for field, amount in pairs(amounts) do
+		into[field] = daily.latest[field] and amount or (tonumber(into[field]) or 0) + amount
 	end
+end
 
-	local day = os.date('%Y-%m-%d')
-	local entry = daily[day]
-	if type(entry) ~= 'table' then
-		entry = {btc = 0, asc = 0, runs = 0}
-		daily[day] = entry
+function daily.today()
+	return os.date('%Y-%m-%d', os.time())
+end
+
+--- Add amounts to today. Local time on purpose: the player thinks in their own day, not in UTC.
+---@param amounts table<string, number> any of btc, asc, runs, electricity, btcRate, ascRate, rateAt.
+function daily.add(amounts)
+	local day = daily.today()
+	local sums = daily.pending[day] or {}
+	daily.pending[day] = sums
+	daily.merge(sums, amounts)
+	daily.saveAt = daily.saveAt or os.clock() + daily.SAVE_DELAY
+end
+
+--- Put the days into the file through .tmp: a torn totals file loses every day at once.
+---@return boolean written false leaves the old file as it was.
+function daily.write(days)
+	local path, encoded = daily.path(), encodeJson(days)
+	local out = io.open(path .. '.tmp', 'w')
+	if not out then return false end
+	local written = out:write(encoded)
+	if not (out:close() and written) then
+		os.remove(path .. '.tmp')
+		return false
 	end
-	entry.btc = (tonumber(entry.btc) or 0) + (run.total.btc or 0)
-	entry.asc = (tonumber(entry.asc) or 0) + (run.total.asc or 0)
-	entry.runs = (tonumber(entry.runs) or 0) + 1
+	if doesFileExist(path) and not os.remove(path) then return false end
+	-- A failure here is not a loss: daily.read picks .tmp up.
+	os.rename(path .. '.tmp', path)
+	return true
+end
 
-	-- The same temp-then-rename dance as the outbox: a torn totals file loses every day at once.
-	local tmpPath = dailyPath() .. '.tmp'
-	local out = io.open(tmpPath, 'w')
-	if not out then
-		debugLog('updateDaily: не удалось открыть ' .. tmpPath)
+--- Write what is gathered; after a failure it stays for the next try.
+function daily.flush()
+	if not next(daily.pending) then return end
+	local days, hasRun = daily.read(), false
+	for day, sums in pairs(days and daily.pending or {}) do
+		local entry = type(days[day]) == 'table' and days[day] or {btc = 0, asc = 0, runs = 0}
+		days[day] = entry
+		hasRun = hasRun or sums.runs ~= nil
+		daily.merge(entry, sums)
+	end
+	if not days or not daily.write(days) then
+		debugLog('daily.flush: не удалось ' .. (days and 'записать ' or 'прочитать ') .. daily.path())
+		daily.saveAt = os.clock() + daily.SAVE_DELAY
 		return
 	end
-	out:write(encodeJson(daily))
-	out:close()
-	os.remove(dailyPath())
-	os.rename(tmpPath, dailyPath())
+	daily.pending, daily.saveAt = {}, nil
+	if daily.onSaved then daily.onSaved(days, hasRun) end
+end
+
+--- Forget every day, the amounts not written yet included.
+function daily.clear()
+	os.remove(daily.path())
+	os.remove(daily.path() .. '.tmp')
+	daily.pending, daily.saveAt = {}, nil
 end
 
 --- Save the last run stats to a JSON file so other tools can read them.
@@ -600,7 +671,8 @@ local function writeLastRunFile(status)
 
 	-- History first: last-run.json is an outbox the Companion consumes and deletes, while these two are the copies that stay on this machine.
 	appendHistory(run)
-	updateDaily(run)
+	daily.add({btc = run.total.btc, asc = run.total.asc, runs = 1})
+	daily.flush()
 	auto.lastTs, auto.lastStatus = run.ts, status
 	recomputeAutoNext()
 
@@ -636,6 +708,747 @@ local function formatDuration(seconds)
 		return string.format('%d мин %d сек', math.floor(seconds / 60), seconds % 60)
 	end
 	return seconds .. ' сек'
+end
+
+-- ============================================================================
+-- ELECTRICITY TOP-UP
+-- ============================================================================
+
+-- Everything about paying lives in this one table: the chunk is close to the limit of 200 locals. Hooks only change pay.run and fill pay.reply, main() sends.
+local pay = {
+	-- Texts the bank windows are recognised by.
+	marks = {
+		-- The row reads "Пополнить счёт на электричество".
+		menuRow = 'на электричество',
+		-- The tax, utility and /flashminer lists share the title.
+		listHas = 'Баланс',
+		listNot = {'Налог', 'налог', 'оммунал', 'Энергия', 'цикл'},
+		inputHas = {'электроэнергию', 'Можно пополнить'},
+		credited = 'Вы успешно пополнили счёт дома за электроэнергию на',
+		noMoney = 'недостаточно денежных средств',
+		noBasement = 'нет подвала для майнинга',
+		prompt = 'Выберите дом в котором хотите пополнить счёт',
+	},
+	MIN = 10000,
+	MAX = 10000000,
+	REPLY_DELAY = 0.1,        -- Seconds between a dialog and the answer.
+	TIMEOUT = 5,              -- Seconds without the expected answer before the run stops.
+	LIST_WAIT = 1.5,          -- Seconds the server gets to show the house list again before the bank is opened anew.
+	REOPEN_PAUSE = 0.5,       -- Seconds from closing a bank window to opening the bank again.
+	CLICK_WAIT = 3,           -- Seconds a clicked house gets to open its window; nothing is paid yet, so the click may be repeated.
+	MENU_WAIT = 3,            -- Seconds the bank menu gets to open.
+	PHONE_VIEW = 'onActiveViewChanged|',  -- The page tells the server which Arizona window is open, 'Phone' among them.
+	QUIET = 1.5,              -- Seconds after a stop when a bank window still on its way is closed, not shown.
+	LATE = 60,                -- Seconds a credit line is still reported after a stop.
+	run = nil,                -- {stage, houses, house, spent, ...} while a top-up goes on.
+	view = nil,               -- The list with our row on screen: {id, houses}.
+	reply = nil,              -- Dialog answer waiting for main().
+	phone = false,            -- Whether the phone is open.
+	reported = false,         -- Whether the page has reported a window since the bank was last opened.
+	hangUp = nil,             -- os.clock() when main() closes the phone left open by a run.
+	quiet = 0,                -- os.clock() until which a late bank window is closed, see QUIET.
+	hush = 0,                 -- os.clock() until which the prompt of the last list is still kept out of the chat.
+	noBasement = {},          -- Numbers of houses the server refused, passed over while their account shows 0.
+	late = 0,                 -- os.clock() until which the missing credit line of the last payment is still expected.
+}
+pay.creditedRaw = cyr(pay.marks.credited)
+
+function auto.paying() return pay.run ~= nil end
+
+function pay.say(text)
+	sampAddChatMessage(tag .. cyr(text), -1)
+end
+
+--- "18.138.307", ":CASH:18.138.307 / :CASH:60.000.000", "18 KK 138.307" -> a number (the part before the slash), nil without digits.
+function pay.money(text)
+	local head = tostring(text or ''):gsub('{%x%x%x%x%x%x}', ''):match('^[^/]*')
+	local numbers = {}
+	for raw in head:gmatch('%d[%d%.,]*') do
+		numbers[#numbers + 1] = tonumber((raw:gsub('[%.,]', '')))
+	end
+	if numbers[1] and numbers[1] < 1000 and (numbers[2] or head:find('KK', 1, true)) then
+		return numbers[1] * 1000000 + (numbers[2] or 0)
+	end
+	return numbers[1]
+end
+
+--- 49800000 -> "49,8 млн".
+function pay.mln(value)
+	return (string.format('%.1f', value / 1000000):gsub('%.', ',')) .. ' млн'
+end
+
+--- 22938994 -> "22.938.994", the way the server shows the account.
+---@param separator? string one character, a dot by default.
+function pay.grouped(value, separator)
+	local digits = tostring(math.floor(tonumber(value) or 0)):reverse():gsub('(%d%d%d)', '%1' .. (separator or '.')):reverse()
+	return (digits:gsub('^%D', ''))
+end
+
+--- 9567 -> "9 567", the way arzhub.top shows it.
+function pay.spaced(value)
+	return pay.grouped(value, ' ')
+end
+
+--- "34 320 $", "9,0 млн $", "318 млн $".
+function pay.shortMoney(value)
+	if value < 1000000 then return pay.spaced(value) .. ' $' end
+	if value < 100000000 then return pay.mln(value) .. ' $' end
+	return pay.spaced(value / 1000000 + 0.5) .. ' млн $'
+end
+
+function pay.dollars(value)
+	return '$' .. pay.grouped(value)
+end
+
+--- The next house to visit and how many are left with it. Every house is opened: only its own window tells the maximum.
+function pay.pick(run)
+	local first, left = nil, 0
+	for _, house in ipairs(run.houses) do
+		if not house.done then
+			first, left = first or house, left + 1
+		end
+	end
+	return first, left
+end
+
+--- Dialog rows the way the server numbers them: blank rows do not count, a list of style 5 has a header.
+function pay.rows(style, text)
+	local rows = {}
+	for line in text:gmatch('[^\r\n]+') do
+		if line:find('%S') then rows[#rows + 1] = line end
+	end
+	return rows, style == 5 and table.remove(rows, 1) or nil
+end
+
+--- Vice City accounts are in another currency, its limits and rate are unknown.
+function pay.viceCity(text)
+	return text:find('CASHV', 1, true) or text:find('VC$', 1, true)
+end
+
+--- The bank house list with balances -> {rows, header, houses}, nil for any other dialog.
+function pay.parseList(style, title, text)
+	local marks = pay.marks
+	if dialogKind(title) ~= DIALOG_HOUSE_LIST or not text:find(marks.listHas, 1, true) then return nil end
+	for _, word in ipairs(marks.listNot) do
+		if text:find(word, 1, true) then return nil end
+	end
+	local rows, header = pay.rows(style, text)
+	local ignored = parseIgnoredHouses()
+	-- An empty account may also mean a house without a basement, the list does not tell: those go last, so a refusal cannot hold up the rest.
+	local houses, empty = {}, {}
+	for i, line in ipairs(rows) do
+		local clean = line:gsub('{%x%x%x%x%x%x}', '')
+		local number = clean:match('^%s*%[%d+%][^\t]-(%d+)%s*\t')
+		local balance = number and pay.money(clean:match('([^\t]*)$'))
+		if balance and not ignored[number] and not pay.viceCity(clean) then
+			local house = {number = number, index = i - 1, balance = balance}
+			if balance > 0 then
+				houses[#houses + 1] = house
+			elseif not pay.noBasement[number] then
+				empty[#empty + 1] = house
+			end
+		end
+	end
+	for _, house in ipairs(empty) do houses[#houses + 1] = house end
+	return {rows = rows, header = header, houses = houses}
+end
+
+function pay.queueReply(id, button, item, input)
+	pay.reply = {id = id, button = button, item = item, input = input or '', at = os.clock() + pay.REPLY_DELAY}
+end
+
+--- Wait for the next answer of the server. The time counts from the reply that causes it, see pay.tick.
+function pay.enter(stage)
+	pay.run.stage = stage
+	pay.run.deadline = os.clock() + pay.patience(stage)
+end
+
+function pay.patience(stage)
+	return stage == 'list' and pay.LIST_WAIT or stage == 'input' and pay.CLICK_WAIT or stage == 'menu' and pay.MENU_WAIT or pay.TIMEOUT
+end
+
+--- The progress row at the bottom of the screen, the same one the collection uses. Hooks only set it, pay.tick draws: no CEF packets from a hook.
+function pay.status(text, last)
+	local run = pay.run
+	ticker.pay = {name = text, badge = run and run.spent > 0 and 'внесено ' .. pay.mln(run.spent) or '', last = last}
+	ticker.lastSent = 0
+end
+
+--- The houses are known: pay them one by one. The list stays hidden, its answer is the first house.
+function pay.begin(id, houses)
+	pay.run = {houses = houses, spent = 0, paidHouses = 0, step = 0}
+	pay.say('Пополняю электричество, телефон закроется сам. Остановить: {FFC870}/crstop')
+	pay.nextHouse(id, houses)
+end
+
+--- End the run with a reason. A list we keep hidden is closed, a window of the player's is not touched.
+function pay.stop(reason, foreign)
+	local run = pay.run
+	local unsent = pay.reply
+	pay.run, pay.reply = nil, nil
+	pay.hush = os.clock() + 1
+	if not foreign then pay.hangUp = os.clock() + pay.REOPEN_PAUSE end
+	-- An answer not sent yet: its dialog is closed instead, and a sum that never left is not a payment.
+	if unsent then run.pending = nil end
+	local hidden = unsent and unsent.id or run.listId
+	pay.status('Пополнение остановлено', true)
+	if hidden then pay.queueReply(hidden, 0, 0) end
+	if not foreign and (not hidden or run.stage == 'menu') then pay.quiet = os.clock() + pay.QUIET end
+	if run.pending then pay.late, pay.lateSum = os.clock() + pay.LATE, run.pending end
+	local spent = run.spent > 0 and ' Внесено: {FFC870}' .. pay.dollars(run.spent) .. '{FFFFFF}.' or ''
+	pay.say('{FF5555}Пополнение остановлено{FFFFFF}' .. (reason and ': ' .. reason or '') .. '.' .. spent)
+	if run.pending then
+		pay.say('{D8D8D8}Последний платёж ' .. pay.dollars(run.pending) .. ' не подтверждён, проверьте баланс дома.')
+	end
+end
+
+--- Answer a fresh house list: the next house, or the end of the run.
+function pay.nextHouse(id, fresh)
+	local run = pay.run
+	local byNumber = {}
+	for _, house in ipairs(fresh) do byNumber[house.number] = house end
+	for _, house in ipairs(run.houses) do
+		local now = byNumber[house.number]
+		if now then
+			house.index, house.balance = now.index, now.balance
+		elseif not house.done then
+			pay.skip(house, 'его нет в списке')
+		end
+	end
+	local house, left = pay.pick(run)
+	-- The list shown after a refusal is dead: the server ignores clicks in it. Closed, then the bank is opened again.
+	if not house or run.dead then
+		pay.queueReply(id, 0, 0)
+		pay.goOn(run, pay.REOPEN_PAUSE)
+		return
+	end
+	if run.house ~= house then run.step = run.step + 1 end
+	run.house, run.listId = house, nil
+	pay.queueReply(id, 1, house.index)
+	pay.enter('input')
+	pay.status(string.format('Дом %d/%d · №%s', run.step, run.step - 1 + left, house.number))
+end
+
+function pay.skip(house, reason)
+	house.done = true
+	pay.say('{D8D8D8}Дом №' .. house.number .. ' пропущен' .. (reason and ': ' .. reason or '') .. '.')
+end
+
+--- No list to answer: through the bank to the houses that are left, or the end of the run.
+function pay.goOn(run, delay)
+	if pay.pick(run) then pay.goToBank(run, delay) else pay.finish() end
+end
+
+function pay.finish()
+	local run = pay.run
+	if run.paidHouses > 0 then
+		pay.say(string.format('Пополнено домов: {FFC870}%d{FFFFFF}, потрачено {FFC870}%s{FFFFFF}.', run.paidHouses, pay.dollars(run.spent)))
+	else
+		pay.say(#run.houses == 0 and 'Домов для пополнения не нашлось.' or 'Все дома уже пополнены.')
+	end
+	pay.status('Пополнение завершено', true)
+	pay.hush = os.clock() + 1
+	pay.hangUp = os.clock() + pay.REOPEN_PAUSE
+	pay.run = nil
+end
+
+--- The input window of the electricity account -> balance, ceiling, room, smallest and largest payment; nil when it is not that window or a number is missing.
+function pay.parseInput(style, text)
+	if style ~= 1 then return nil end
+	for _, word in ipairs(pay.marks.inputHas) do
+		if not text:find(word, 1, true) then return nil end
+	end
+	local state = text:match('Текущее состояние[^\r\n]*') or ''
+	local balance, ceiling = pay.money(state), pay.money(state:match('/(.*)'))
+	local room = pay.money(text:match('Можно пополнить[^\r\n]*'))
+	if not (balance and ceiling and room) then return nil end
+	return {
+		balance = balance, ceiling = ceiling, room = room,
+		min = pay.money(text:match('не меньше(.-) и не более')) or pay.MIN,
+		max = pay.money(text:match('и не более(.-) за одно')) or pay.MAX,
+	}
+end
+
+--- The sum goes in here and nowhere else.
+function pay.onInput(id, window)
+	local run, house = pay.run, pay.run.house
+	if house.paidAt and window.balance <= house.paidAt then
+		run.listId = id
+		pay.stop('баланс дома №' .. house.number .. ' не вырос после платежа')
+		return
+	end
+	-- The server refuses the round maximum itself.
+	local need = math.min(window.ceiling - 1 - window.balance, window.room - 1)
+	local amount = math.min(need, window.max)
+	if amount < window.min then
+		-- The house is full. The list does not come back after "Отмена".
+		house.done = true
+		pay.queueReply(id, 0, 0)
+		pay.goOn(run, pay.REOPEN_PAUSE)
+		return
+	end
+	house.silent = nil
+	-- This payment fills the house, no need to open it again.
+	run.fills = need - amount < window.min
+	house.paidAt, run.pending = window.balance, amount
+	pay.queueReply(id, 1, 0, string.format('%d', amount))
+	pay.enter('credit')
+end
+
+--- Dialogs of a run. Returns false to hide the dialog, nil to leave it to the player.
+function pay.onDialog(id, style, title, text)
+	local run = pay.run
+	local list = pay.parseList(style, title, text)
+	local found, count = nil, 0
+	for i, line in ipairs((pay.rows(style, text))) do
+		if line:find(pay.marks.menuRow, 1, true) then found, count = i - 1, count + 1 end
+	end
+	-- Also when a late list got ahead of the menu: the click made in that list is lost, the menu leads to a fresh one.
+	if count == 1 and run.menuDue and run.stage ~= 'credit' then
+		run.menuDue, run.menuDone = nil, true
+		-- Only a guess: a report since then knows better, the player may have closed the phone.
+		if run.mode ~= 'blink' and not pay.reported then pay.phone = true end
+		run.listId = nil
+		pay.queueReply(id, 1, found)
+		pay.enter('menu')
+		return false
+	end
+	if run.stage == 'menu' then
+		if list then
+			if run.houses then pay.nextHouse(id, list.houses) else pay.begin(id, list.houses) end
+			return false
+		end
+		-- The window of the last click, late: the bank is being opened again already.
+		-- Kept to be closed if the run ends before the menu comes.
+		if run.houses and pay.parseInput(style, text) then
+			run.listId = id
+			return false
+		end
+	elseif list and (run.stage == 'list' or run.stage == 'credit') then
+		if run.stage == 'list' then
+			pay.nextHouse(id, list.houses)
+		else
+			-- The list overtook the credit line: kept until the payment is confirmed.
+			run.listId, run.fresh = id, list.houses
+		end
+		return false
+	elseif list and run.stage == 'input' then
+		-- The list instead of the window: no basement, a flat, someone else's house. Nothing was paid.
+		pay.skip(run.house)
+		run.dead = true
+		pay.nextHouse(id, list.houses)
+		return false
+	elseif run.stage == 'input' or run.stage == 'list' then
+		local window = pay.parseInput(style, text)
+		if window then
+			pay.onInput(id, window)
+			return false
+		end
+	end
+	pay.stop('открылось незнакомое окно', true)
+end
+
+--- A bank window that answers a click made right before the stop: closed instead of popping up.
+function pay.closeLate(id, style, title, text)
+	if os.clock() >= pay.quiet then return false end
+	if not (pay.parseInput(style, text) or pay.parseList(style, title, text) or text:find(pay.marks.menuRow, 1, true)) then return false end
+	pay.quiet = 0
+	pay.queueReply(id, 0, 0)
+	return true
+end
+
+--- Any credited payment, /crpay or made by hand, goes to the totals of the day. Called for every chat line, so the encoded text is checked first.
+function pay.count(rawText)
+	if not rawText:find(pay.creditedRaw, 1, true) then return end
+	-- From the start of the line: players can type the same words.
+	local plain = cyr:decode(rawText):gsub('{%x%x%x%x%x%x}', '')
+	local sum = pay.money(plain:match('^%[Информация%]%s*' .. pay.marks.credited .. '(.*)'))
+	if sum and not pay.viceCity(plain) then daily.add({electricity = sum}) end
+end
+
+--- Chat lines of the server: a payment credited, or not enough money.
+function pay.onMessage(text)
+	local credited = text:find(pay.marks.credited, 1, true)
+	local amount = credited and pay.money(text:sub(credited))
+	local run = pay.run
+	if credited and not (run and run.pending and (amount or run.pending) == run.pending) then
+		-- Not the payment we wait for: a late one of a stopped run, or the player's own.
+		if os.clock() < pay.late and amount == pay.lateSum then
+			pay.say('Платёж зачислен с опозданием: {FFC870}' .. pay.dollars(amount))
+			pay.late = 0
+		end
+	elseif credited then
+		run.spent = run.spent + run.pending
+		run.pending = nil
+		if run.fills then run.house.done = true end
+		if not run.house.counted then
+			run.house.counted = true
+			run.paidHouses = run.paidHouses + 1
+		end
+		if run.fresh then
+			local id, fresh = run.listId, run.fresh
+			run.fresh = nil
+			pay.nextHouse(id, fresh)
+		else
+			pay.enter('list')
+		end
+	elseif run and text:find(pay.marks.noMoney, 1, true) then
+		run.pending = nil
+		pay.stop('не хватает денег')
+	elseif run and run.stage == 'input' and text:find(pay.marks.noBasement, 1, true) then
+		-- Skipped when the list comes back, see onDialog. Remembered until the script restarts: a basement may be built.
+		pay.noBasement[run.house.number] = true
+	end
+end
+
+--- Our row on top of the house list, nil for any other dialog.
+function pay.decorate(id, style, title, button1, button2, text)
+	local list = pay.parseList(style, title, text)
+	if not list or #list.houses == 0 then return nil end
+	-- No sum: the list does not tell an empty account from a house nobody can pay for.
+	local _, tabs = list.rows[1]:gsub('\t', '')
+	local row = '{C0C0C0}[{FFA31A}»{C0C0C0}] {FFC870}Пополнить все дома' .. ('\t '):rep(tabs)
+	pay.view = {id = id, houses = list.houses}
+	return {id, style, cyr(title), button1, button2, cyr((list.header and list.header .. '\n' or '') .. row .. '\n' .. table.concat(list.rows, '\n'))}
+end
+
+--- /crpay: through the phone and the bank to the house list.
+function pay.command()
+	if pay.run then
+		pay.say('Идёт пополнение. Остановить: {FFC870}/crstop')
+	elseif isEnabled then
+		pay.say('Идёт сбор, пополнить можно после него.')
+	elseif auto.calling() then
+		pay.say(auto.calling())
+	elseif sampIsDialogActive() then
+		pay.say('Сначала закройте открытое окно.')
+	else
+		pay.goToBank({spent = 0})
+		pay.status('Открываю банк...')
+	end
+end
+
+--- main() opens the bank on its next tick; a run in progress comes back to its houses.
+function pay.goToBank(run, delay)
+	pay.run = run
+	spareListUntil = 0  -- The guard of a finished collection would swallow the bank list.
+	run.start, run.menuDone, run.dead, run.retried = os.clock() + (delay or 0), nil, nil, nil
+	pay.enter('menu')
+end
+
+--- /phone is a switch: with the phone open already it would close it, and the app would be pressed in nothing.
+---@param mode string 'app' - the phone is open; 'blink' - open it and close at once; 'hold' - open it and leave till the end of the run, so that it does not flash at every house.
+function pay.openBank(mode)
+	pay.run.mode, pay.reported = mode, false
+	if mode ~= 'app' then sampSendChat('/phone') end
+	local bs, event = raknetNewBitStream(), 'launchedApp|24'
+	raknetBitStreamWriteInt8(bs, 220)
+	raknetBitStreamWriteInt8(bs, 18)
+	raknetBitStreamWriteInt16(bs, #event)
+	raknetBitStreamWriteString(bs, event)
+	raknetBitStreamWriteInt32(bs, 0)
+	raknetSendBitStream(bs)
+	raknetDeleteBitStream(bs)
+	if mode == 'blink' then sampSendChat('/phone') end
+	pay.run.menuDue = true
+end
+
+--- One main() tick: the queued answer, the way into the bank, the deadline.
+function pay.tick()
+	local now = os.clock()
+	local run = pay.run
+	-- Resent once a second like the collection row; the last one fades out quickly.
+	if ticker.pay and now - ticker.lastSent >= 1 then
+		sendTickerRows(ticker.pay.last and 2500 or nil)
+		if ticker.pay.last then ticker.pay = nil end
+	end
+	-- A new run may still need the phone, it closes the phone itself at its end.
+	if pay.hangUp and run then
+		pay.hangUp = nil
+	elseif pay.hangUp and now >= pay.hangUp then
+		pay.hangUp = nil
+		if pay.phone then sampSendChat('/phone') end
+	end
+	if run and run.start and now >= run.start then
+		run.start = nil
+		debugLog('пополнение: открываю банк, телефон ' .. (pay.phone and 'открыт' or 'закрыт'))
+		pay.openBank(pay.phone and 'app' or run.houses and 'hold' or 'blink')
+	end
+	if pay.reply and now >= pay.reply.at then
+		local r = pay.reply
+		pay.reply = nil
+		debugLog(string.format('пополнение: ответ dlg=%s btn=%s item=%s "%s"', tostring(r.id), tostring(r.button), tostring(r.item), r.input))
+		sampSendDialogResponse(r.id, r.button, r.item, r.input)
+		if run then run.deadline = now + pay.patience(run.stage) end
+	elseif run and run.stage == 'list' and now >= run.deadline then
+		-- The server did not show the list again by itself. At the end of the run it may still be on its way.
+		pay.goOn(run)
+		if not pay.run then pay.quiet = now + pay.QUIET end
+	elseif run and run.stage == 'input' and now >= run.deadline then
+		-- The server kept silent about the click: once more through the bank, then the house is left out.
+		local house = run.house
+		if house.silent then
+			pay.skip(house, 'сервер не ответил')
+		end
+		house.silent = true
+		pay.goToBank(run)
+	elseif run and run.stage == 'menu' and not run.menuDone and not run.retried and now >= run.deadline then
+		-- The phone may be not in the state we think: once more the other way round.
+		run.retried = true
+		pay.openBank((run.mode == 'blink' or pay.phone and run.mode ~= 'app') and 'app' or 'hold')
+		pay.enter('menu')
+	elseif run and now >= run.deadline then
+		pay.stop(run.stage == 'menu' and 'банк не открыл список домов' or 'сервер не ответил')
+	end
+end
+
+-- The rates of BTC and ASC: the bank tells them by phone. Asked once a day after a collection, or with the button in the window. Hooks only fill the slots, main() sends.
+local rate = {
+	MARK = cyr('центрального банка'),  -- Tells the window of the bank, in the encoding of the game.
+	AFTER_RUN = 2,    -- Seconds from the end of a collection to the call.
+	WAIT = 5,         -- Seconds the bank gets to answer.
+	LATE = 3,         -- Seconds after that when its window is still hidden. Short: the player may call by hand then.
+	OPENS = 2,        -- Seconds from the call, then from its answer, in which a phone seen open is the one of the call.
+	due = nil,        -- os.clock() of the call after a collection.
+	closing = nil,    -- {at, till}: the player's phone is being closed before the call, the server takes none while it is open.
+	asked = nil,      -- {manual, deadline} while the answer is awaited.
+	hideUntil = 0,    -- os.clock() until which the window of the bank is ours, not the player's.
+	reply = nil,      -- {id, at}: the window to close.
+	phone = nil,      -- {since, opened, closeAt, sent}: the phone the call opens.
+}
+
+--- After a collection, when the day has no rate yet.
+function rate.afterRun(days)
+	local day = days[daily.today()]
+	if type(day) ~= 'table' or not tonumber(day.btcRate) then rate.due = os.clock() + rate.AFTER_RUN end
+end
+
+--- From the call until its window and its phone are gone. The server may keep one dialog at a time, so nothing else is started meanwhile.
+function rate.busy()
+	return rate.closing ~= nil or rate.asked ~= nil or rate.reply ~= nil or rate.phone ~= nil
+end
+
+--- What to tell a player who starts something during the call, nil without one.
+function auto.calling()
+	return rate.busy() and 'Узнаю курс в банке, попробуйте через пару секунд.' or nil
+end
+
+--- The newest day with a rate, nil when none is known.
+function rate.latest(days)
+	local newest
+	for day, entry in pairs(days) do
+		if type(day) == 'string' and type(entry) == 'table' and tonumber(entry.btcRate) and (not newest or day > newest) then newest = day end
+	end
+	return newest and days[newest]
+end
+
+---@param manual boolean asked with the button: failures are told in the chat.
+function rate.call(manual)
+	rate.due = nil
+	if rate.busy() or isEnabled or pay.run then return end
+	if sampIsDialogActive() or not manual and (pay.phone or sampIsChatInputActive() or sampGetGamestate() ~= 3) then
+		if manual then pay.say('Сначала закройте открытое окно.') else debugLog('курс: игрок занят, звонок пропущен') end
+		return
+	end
+	if pay.phone then
+		sampSendChat('/phone')
+		rate.closing = {at = os.clock() + 0.3, till = os.clock() + 1.5}
+	else
+		rate.dial(manual)
+	end
+end
+
+---@param manual boolean see rate.call
+function rate.dial(manual)
+	local now = os.clock()
+	rate.asked = {manual = manual, deadline = now + rate.WAIT}
+	rate.hideUntil = now + rate.WAIT + rate.LATE
+	rate.phone = {since = now}
+	sampSendChat('/call 8828')
+end
+
+--- The bank has answered, or will not. An answer means the call went through, maybe with a lag: the phone is looked for from now on.
+function rate.done(answered)
+	local now = os.clock()
+	rate.asked = nil
+	-- Gone when the player has closed it during the call.
+	if not rate.phone then return end
+	rate.phone.closeAt = now + 0.5
+	if answered then rate.phone.since = now end
+end
+
+--- /phone is a switch: only the phone the call has opened is closed, and only once.
+function rate.tickPhone(now)
+	local phone = rate.phone
+	if not phone then return end
+	local opening = now <= phone.since + rate.OPENS
+	if pay.phone and opening then phone.opened = true end
+	if phone.opened and not pay.phone then
+		rate.phone = nil
+	elseif phone.closeAt and now >= phone.closeAt then
+		-- A top-up uses the phone and closes it itself.
+		if phone.opened and not phone.sent and not pay.run then
+			sampSendChat('/phone')
+			phone.sent, phone.closeAt = true, now + rate.OPENS
+		elseif phone.opened or not opening then
+			rate.phone = nil
+		end
+	end
+end
+
+--- "Курс BTC: :CASH:49.109" -> the rates, nil without them.
+function rate.parse(text)
+	-- The server has written BTC with Cyrillic letters too.
+	local clean = text:gsub('{%x%x%x%x%x%x}', ''):gsub('Т', 'T'):gsub('С', 'C')
+	local btc, asc = pay.money(clean:match('Курс BTC:([^\n]*)')), pay.money(clean:match('Курс ASC:([^\n]*)'))
+	return btc and {btcRate = btc, ascRate = asc, rateAt = os.time()}
+end
+
+--- The window of the bank, read whoever has called. Returns false to hide it.
+function rate.onDialog(id, rawText)
+	if not rawText:find(rate.MARK, 1, true) then return end
+	local text = cyr:decode(rawText)
+	local rates = rate.parse(text)
+	if not rates then
+		debugLog('курс: окно банка не разобрано\n' .. text)
+		return
+	end
+	daily.add(rates)
+	local now = os.clock()
+	daily.saveAt = now  -- The player looks at the window: main() writes and shows it on the next tick.
+	if now >= rate.hideUntil then return end
+	rate.hideUntil = 0
+	rate.reply = {id = id, at = now + 0.1}
+	if rate.asked then rate.done(true) end
+	return false
+end
+
+function rate.tick()
+	local now = os.clock()
+	if rate.due and now >= rate.due then rate.call(false) end
+	local closing = rate.closing
+	if closing and now >= closing.at and (not pay.phone or now >= closing.till) then
+		rate.closing = nil
+		rate.dial(true)
+	end
+	if rate.reply and now >= rate.reply.at then
+		local id = rate.reply.id
+		rate.reply = nil
+		sampSendDialogResponse(id, 0, 0, '')
+	end
+	if rate.asked and now >= rate.asked.deadline then
+		debugLog('курс: банк не ответил')
+		if rate.asked.manual then pay.say('Банк не ответил, курс прежний.') end
+		rate.done()
+	end
+	rate.tickPhone(now)
+end
+
+-- Results in Telegram through the player's own bot. Messages only go to the queue, main() sends them one by one in an effil thread. The token is a part of the address: neither goes to the logs.
+local tg = {
+	GUIDE = 'https://arzhub.top/hub/telegram',
+	-- The second is an address of Telegram itself, for providers that block the name.
+	HOSTS = {'api.telegram.org', '149.154.167.220'},
+	TIMEOUT = 10,     -- Seconds for one network step.
+	DEADLINE = 30,    -- Seconds after which a silent thread is given up.
+	effil = nil,      -- The library, nil when the player has none.
+	host = 1,         -- The address that worked last.
+	queue = {},       -- {body, tries, series}: series - reports a series of failures, see tg.failed.
+	thread = nil,     -- The request on its way.
+	deadline = 0,
+	state = nil,      -- {text, bad, answer}: how the last message went, for the window.
+}
+do
+	local ok, lib = pcall(require, 'effil')
+	tg.effil = ok and lib or nil
+end
+
+---@param test? boolean from the button: sent even while the switch is off.
+---@return table|nil message as queued
+function tg.push(text, test)
+	local s = config.settings
+	if not tg.effil or not (s.telegram or test) then return end
+	if s.telegram_token == '' or s.telegram_chat == '' then
+		tg.state = {text = 'Впишите токен и Chat ID.', bad = true}
+		return
+	end
+	local function encode(value)
+		return (value:gsub('[^%w]', function(c) return string.format('%%%02X', c:byte()) end))
+	end
+	local message = {body = 'chat_id=' .. encode(s.telegram_chat) .. '&text=' .. encode(text), tries = 0}
+	tg.queue[#tg.queue + 1] = message
+	return message
+end
+
+--- Name of the player at the head of every message: there may be several accounts.
+function tg.who()
+	local ok, name = pcall(function()
+		local _, id = sampGetPlayerIdByCharHandle(PLAYER_PED)
+		return sampGetPlayerNickname(id)
+	end)
+	return ok and name or 'Crypto Collector'
+end
+
+function tg.test()
+	tg.push('✅ ' .. tg.who() .. ': уведомления Crypto Collector работают', true)
+end
+
+function tg.start(message)
+	local ok, thread = pcall(function()
+		return tg.effil.thread(function(url, body, seconds)
+			local ok, code, answer = pcall(function()
+				local http, https, ltn12 = require 'socket.http', require 'ssl.https', require 'ltn12'
+				http.TIMEOUT, https.TIMEOUT = seconds, seconds
+				local response = {}
+				local sent, status = https.request({
+					url = url, method = 'POST', source = ltn12.source.string(body), sink = ltn12.sink.table(response),
+					headers = {host = 'api.telegram.org', ['content-type'] = 'application/x-www-form-urlencoded', ['content-length'] = tostring(#body)},
+				})
+				return sent and status, table.concat(response)
+			end)
+			return {ok and tonumber(code) or 0, ok and answer or ''}
+		end)('https://' .. tg.HOSTS[tg.host] .. '/bot' .. config.settings.telegram_token .. '/sendMessage', message.body, tg.TIMEOUT)
+	end)
+	message.tries = message.tries + 1
+	tg.thread, tg.deadline = ok and thread or nil, os.clock() + tg.DEADLINE
+	if not ok then tg.done(0) end
+end
+
+---@param code number HTTP status, 0 when there was no answer.
+function tg.done(code, answer)
+	if tg.thread then pcall(function() tg.thread:cancel(0) end) end
+	tg.thread = nil
+	pcall(collectgarbage, 'collect')  -- GC can throw from __gc of effil handles.
+	-- Telegram always answers in JSON: anything else is a page of the provider in its place.
+	local ok, decoded = pcall(decodeJson, answer)
+	if not ok or type(decoded) ~= 'table' then code = 0 end
+	debugLog('telegram: адрес ' .. tg.host .. ', код ' .. code)
+	if code == 0 then
+		tg.host = tg.host % #tg.HOSTS + 1
+		if tg.queue[1].tries < #tg.HOSTS then return end
+		tg.state = {text = 'Не отправлено: нет связи с Telegram.', bad = true}
+	elseif code == 200 then
+		tg.state = {text = 'Доставлено в ' .. os.date('%H:%M')}
+	else
+		tg.state = {text = 'Не отправлено. Проверьте токен и Chat ID и напишите своему боту /start.', bad = true,
+			answer = decoded.description or 'код ' .. code}
+	end
+	local message = table.remove(tg.queue, 1)
+	-- Not delivered: the next failure of the series is told instead.
+	if message.series and code ~= 200 then auto.failing = false end
+end
+
+function tg.tick()
+	if not tg.thread then
+		if tg.queue[1] then tg.start(tg.queue[1]) end
+		return
+	end
+	local ok, result = pcall(function() return tg.thread:get(0) end)
+	if ok and result then
+		tg.done(result[1], result[2])
+	elseif not ok or os.clock() >= tg.deadline then
+		tg.done(0)
+	end
 end
 
 local window      -- Window state pointer, alive only together with mimgui.
@@ -752,7 +1565,8 @@ end
 	window = imgui.new.bool(false)
 	local forcedTab = nil          -- 'history' | 'settings' | 'help', set when the window opens.
 	local historyCache = {}        -- Runs from history.jsonl, read when the window opens.
-	local dailyCache = {}          -- Per-day totals from daily.json.
+	local dailyCache = {}          -- Per-day totals from daily.json, with the income of each day.
+	local lastRate = nil           -- The newest day with a rate: {btcRate, ascRate, rateAt}.
 	local selectedRun = nil        -- ts of the expanded run: survives a period switch and a resort.
 	local periodIndex = 1          -- Selected period on the history tab.
 	local confirmClear = false     -- Second stage of the clear button.
@@ -770,6 +1584,9 @@ end
 	-- Mirrors of the settings for the controls.
 	local uiSilent = imgui.new.bool(false)
 	local uiAuto = imgui.new.bool(false)
+	local uiTelegram = imgui.new.bool(false)
+	local uiTgToken = imgui.new.char[128](config.settings.telegram_token)
+	local uiTgChat = imgui.new.char[32](config.settings.telegram_chat)
 	local uiIgnoreInput = imgui.new.char[8]('')  -- House number to add to the ignore list.
 
 	-- ImGuiTabBarFlags_NoTooltip = 1 << 5: ImGui tabs have a built-in tooltip that merely repeats the tab name. Turn it off.
@@ -896,13 +1713,6 @@ end
 		return value, changed
 	end
 
-	--- 46602199 -> "46.602.199", the way the server shows the account.
-	local function formatMoney(value)
-		local digits = tostring(math.floor(tonumber(value) or 0))
-		local grouped = (digits:reverse():gsub('(%d%d%d)', '%1.'):reverse())
-		return (grouped:gsub('^%.', ''))
-	end
-
 	--- Russian plural forms: 1 прогон, 2 прогона, 5 прогонов.
 	local function plural(n, one, few, many)
 		local last, lastTwo = n % 10, n % 100
@@ -937,22 +1747,22 @@ end
 	end
 
 	--- Totals for a period. Taken from daily.json on purpose: it is kept forever while history.jsonl is trimmed, so "Всё время" stays correct even after a trim.
+	---@return {btc: number, asc: number, runs: number, electricity: number, income: number}
 	local function periodTotals(key)
 		local from, to = periodRange(key)
-		local btc, asc, runs = 0, 0, 0
-		for date, entry in pairs(dailyCache) do
-			local y, m, d = tostring(date):match('^(%d+)-(%d+)-(%d+)$')
-			if y and type(entry) == 'table' then
-				-- Noon, so comparing against midnight boundaries does not depend on a daylight saving shift.
-				local ts = os.time({year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 12})
-				if inRange(ts, from, to) then
-					btc = btc + (tonumber(entry.btc) or 0)
-					asc = asc + (tonumber(entry.asc) or 0)
-					runs = runs + (tonumber(entry.runs) or 0)
+		-- Noon, so that a daylight saving shift within the period does not move its first day.
+		from = from and os.date('%Y-%m-%d', from + 43200)
+		to = to and os.date('%Y-%m-%d', to + 43200)
+		local totals = {btc = 0, asc = 0, runs = 0, electricity = 0, income = 0}
+		for day, entry in pairs(dailyCache) do
+			-- The keys are YYYY-MM-DD, they compare as text.
+			if type(entry) == 'table' and type(day) == 'string' and (not from or day >= from) and (not to or day < to) then
+				for field, sum in pairs(totals) do
+					totals[field] = sum + (tonumber(entry[field]) or 0)
 				end
 			end
 		end
-		return btc, asc, runs
+		return totals
 	end
 
 	--- Runs of the period, newest first.
@@ -969,17 +1779,41 @@ end
 		return list
 	end
 
-	local function readDaily()
-		local content = readFile(dailyPath())
-		if not content then return {} end
-		local ok, decoded = pcall(decodeJson, content)
-		return (ok and type(decoded) == 'table') and decoded or {}
+	--- Take the totals for drawing. Each day is worth its own rate, without one the last known before it, before the first one the first.
+	local function useDaily(days)
+		local order, rates = {}, {}
+		for day, entry in pairs(days) do
+			if type(day) == 'string' and type(entry) == 'table' then order[#order + 1] = day end
+		end
+		table.sort(order)
+		dailyCache, lastRate = days, rate.latest(days)
+		local function carry(entry)
+			rates.btcRate = tonumber(entry.btcRate) or rates.btcRate
+			rates.ascRate = tonumber(entry.ascRate) or rates.ascRate
+		end
+		-- Backwards first: leaves the earliest rates for the days before them.
+		for i = #order, 1, -1 do
+			local entry = days[order[i]]
+			carry(entry)
+		end
+		for _, day in ipairs(order) do
+			local entry = days[day]
+			carry(entry)
+			entry.income = (tonumber(entry.btc) or 0) * (rates.btcRate or 0) + (tonumber(entry.asc) or 0) * (rates.ascRate or 0)
+		end
+	end
+
+	function daily.onSaved(days, hasRun)
+		if not window[0] then return end
+		useDaily(days)
+		-- The list of runs must not fall behind the tiles.
+		if hasRun then historyCache = readHistory() end
 	end
 
 	--- Reload both files. Called when the window opens, never per frame.
 	local function loadWindowData()
 		historyCache = readHistory()
-		dailyCache = readDaily()
+		useDaily(daily.read() or {})
 		selectedRun = nil
 		confirmClear = false
 	end
@@ -1234,7 +2068,7 @@ end
 			local level = balanceLevel(balance)
 			local balanceColor = level == 'urgent' and COLOR_BAD or level and COLOR_WARN or COLOR_GOOD
 			-- A healthy account keeps only its icon green, so the collected column stands out.
-			drawSignal(ic('money'), formatMoney(balance), balanceColor, level ~= nil)
+			drawSignal(ic('money'), pay.grouped(balance), balanceColor, level ~= nil)
 			imgui.NextColumn()
 		end
 
@@ -1264,7 +2098,7 @@ end
 			})
 			imgui.NextColumn()
 
-			drawSignal(ic('money'), formatMoney(totals.balance), COLOR_GOOD)
+			drawSignal(ic('money'), pay.grouped(totals.balance), COLOR_GOOD)
 			imgui.NextColumn()
 		end
 
@@ -1275,7 +2109,7 @@ end
 	local function drawRunDetail(run)
 		local houses = run.houses
 		if type(houses) ~= 'table' or #houses == 0 then
-			imgui.TextDisabled(txt('В этом прогоне нет домов с картами.'))
+			imgui.TextDisabled(txt('В этом сборе нет домов с картами.'))
 			return
 		end
 		drawHouseTable(houses)
@@ -1308,6 +2142,108 @@ end
 		imgui.PopStyleColor(1)
 	end
 
+	local ACTION_BAR_HEIGHT = 30
+
+	--- A button with its chat command in a paler colour. An imgui label has one colour, so the text goes over an empty button.
+	local function drawCommandButton(text, command, id, width, primary)
+		command = '(' .. command .. ')'
+		local pos = imgui.GetCursorPos()
+		local size = imgui.ImVec2(width, ACTION_BAR_HEIGHT)
+		local pressed
+		if primary then pressed = theme.primaryButton('###' .. id, size) else pressed = imgui.Button('###' .. id, size) end
+		local gap = 6
+		local textSize, commandSize = imgui.CalcTextSize(txt(text)), imgui.CalcTextSize(txt(command))
+		imgui.SetCursorPos(imgui.ImVec2(pos.x + (width - textSize.x - gap - commandSize.x) / 2, pos.y + (ACTION_BAR_HEIGHT - textSize.y) / 2))
+		imgui.TextColored(primary and theme.bg or theme.text, txt(text))
+		imgui.SameLine(0, gap)
+		imgui.TextColored(primary and theme.rgb('111213', 0.78) or theme.muted, txt(command))
+		-- Back to the right of the button, as if nothing was drawn over it.
+		imgui.SetCursorPos(imgui.ImVec2(pos.x + width + imgui.GetStyle().ItemSpacing.x, pos.y))
+		return pressed
+	end
+
+	--- Keep to the row, the next item of this width ends at the right edge.
+	local function sameLineRight(width)
+		imgui.SameLine(imgui.GetWindowWidth() - 18 - width)
+	end
+
+	--- "Курс: BTC 49 109 $ · ASC 47 000 $ · 5 минут назад" and the button on the right.
+	local function drawRateRow()
+		if lastRate then
+			local asc = tonumber(lastRate.ascRate)
+			local at = tonumber(lastRate.rateAt)
+			imgui.TextDisabled(txt('Курс: BTC ' .. pay.spaced(lastRate.btcRate) .. ' $' .. (asc and ' · ASC ' .. pay.spaced(asc) .. ' $' or '')
+				.. (at and ' · ' .. (formatRelative(at) or formatDateTime(at)) or '')))
+		else
+			imgui.TextDisabled(txt('Курс неизвестен'))
+		end
+		if isEnabled or pay.run then return end
+		if rate.busy() then
+			local wait = txt('узнаю курс...')
+			sameLineRight(imgui.CalcTextSize(wait).x)
+			imgui.TextDisabled(wait)
+			return
+		end
+		local label = txt('Обновить')
+		sameLineRight(imgui.CalcTextSize(label).x + imgui.GetStyle().FramePadding.x * 2)
+		if imgui.SmallButton(label .. '###rate') then rate.call(true) end
+	end
+
+	--- All that drawActionBar takes: the separator, the row of the rate, the buttons.
+	local function actionBarHeight()
+		return 10 + imgui.CalcTextSize('A').y + imgui.GetStyle().ItemSpacing.y * 2 + ACTION_BAR_HEIGHT
+	end
+
+	--- The bottom of the main tab: both actions, or what is going on now with a stop button.
+	local function drawActionBar()
+		imgui.Separator()
+		drawRateRow()
+		imgui.Spacing()
+		local avail = imgui.GetContentRegionAvail().x
+		local width = (avail - imgui.GetStyle().ItemSpacing.x) / 2
+		if isEnabled or pay.run then
+			local status
+			if isEnabled then
+				status = 'Идёт сбор' .. (#collectingHouses > 0 and string.format(': дом %d из %d', currentHouseIndex, #collectingHouses) or '...')
+			else
+				status = 'Идёт пополнение' .. (pay.run.house and ': дом №' .. pay.run.house.number or '...')
+			end
+			imgui.TextColored(COLOR_GOOD, txt(status))
+			imgui.SameLine(avail - width + imgui.GetStyle().WindowPadding.x)
+			if drawCommandButton('Остановить', '/crstop', 'stoprun', width) then
+				-- A top-up is stopped alone; for a collection it is the same as /crstop, the timer would start it again.
+				if isEnabled then stopEverything() else pay.stop() end
+			end
+			return
+		end
+		-- The window closes: both jobs go on in the game, and the player should be watching that.
+		if drawCommandButton(withIcon('working', 'Начать сбор'), '/crstart', 'startrun', width, true) then
+			window[0] = false
+			startCryptoCollection()
+		end
+		if drawCommandButton(withIcon('money', 'Пополнить электричество'), '/crpay', 'paystart', width) then
+			window[0] = false
+			pay.command()
+		end
+	end
+
+	--- A row of framed tiles, a caption over a value, sharing the width evenly.
+	---@param tiles {caption: string, value: number, format: function, color: table}[] zero values are muted.
+	local function drawTiles(tiles)
+		local style = imgui.GetStyle()
+		local gap = style.ItemSpacing.x
+		local width = (imgui.GetContentRegionAvail().x - gap * (#tiles - 1)) / #tiles
+		-- Two spare pixels, or rounding would bring up a scrollbar.
+		local height = imgui.CalcTextSize('A').y * 2 + style.ItemSpacing.y + style.WindowPadding.y * 2 + 2
+		for i, tile in ipairs(tiles) do
+			if i > 1 then imgui.SameLine(0, gap) end
+			imgui.BeginChild('##tile' .. i, imgui.ImVec2(width, height), true)
+			imgui.TextDisabled(txt(tile.caption))
+			imgui.TextColored(tile.value == 0 and theme.muted or tile.color, txt(tile.format(tile.value)))
+			imgui.EndChild()
+		end
+	end
+
 	local function drawHistoryTab()
 		-- Period switch: the buttons split the width evenly.
 		local avail = imgui.GetContentRegionAvail().x
@@ -1320,42 +2256,28 @@ end
 				selectedRun = nil
 			end
 		end
-		imgui.Separator()
+		imgui.Spacing()
 
 		local period = PERIODS[periodIndex]
-		local btc, asc, runs = periodTotals(period.key)
-		imgui.Text(txt(iconsReady and glyphs.coins or 'Собрано:'))
-		imgui.SameLine()
-		imgui.TextColored(COLOR_GOLD, txt(string.format('%d BTC', btc)))
-		if asc > 0 then
-			imgui.SameLine()
-			imgui.TextColored(COLOR_WARN, txt(string.format('%d ASC', asc)))
-		end
-		imgui.SameLine()
-		imgui.TextDisabled(txt(string.format('за %d %s', runs, plural(runs, 'прогон', 'прогона', 'прогонов'))))
+		local totals = periodTotals(period.key)
+		local runs = totals.runs
+		drawTiles({
+			{caption = 'Сбор BTC', value = totals.btc, format = pay.spaced, color = COLOR_GOLD},
+			{caption = 'ASC', value = totals.asc, format = pay.spaced, color = COLOR_WARN},
+			{caption = 'Электричество', value = totals.electricity, format = pay.shortMoney, color = theme.text},
+			{caption = 'Доход', value = totals.income, format = lastRate and pay.shortMoney or function() return 'нет курса' end, color = COLOR_GOOD},
+		})
+		imgui.TextDisabled(txt(string.format('%d %s', runs, plural(runs, 'сбор', 'сбора', 'сборов'))))
 
-		-- On the right, the "when it was collected" group and the start button: the date is pinned to the button instead of hanging in the middle of the row.
-		local rightEdge = imgui.GetWindowWidth() - 18
-		local label = isEnabled and 'Сбор идёт...' or withIcon('working', 'Начать сбор')
-		local buttonWidth = imgui.CalcTextSize(txt(label)).x + 24
-
+		-- On the right, when the last run was.
 		local newest = lastRunTs()
 		if newest then
-			local when = formatRelative(newest) or formatDateTime(newest)
-			imgui.SameLine(rightEdge - buttonWidth - 14 - imgui.CalcTextSize(txt(when)).x)
+			local when = 'последний ' .. (formatRelative(newest) or formatDateTime(newest))
+			sameLineRight(imgui.CalcTextSize(txt(when)).x)
 			imgui.TextDisabled(txt(when))
 			if imgui.IsItemHovered() then
 				imgui.SetTooltip(txt('Последний сбор: ' .. formatDateTime(newest)))
 			end
-		end
-
-		imgui.SameLine(rightEdge - buttonWidth)
-		if isEnabled then
-			imgui.TextColored(COLOR_GOOD, txt(label))
-		elseif theme.primaryButton(txt(label) .. '###startrun', imgui.ImVec2(buttonWidth, 0)) then
-			-- The window is closed: collection takes minutes, and the player should be watching the game, not this.
-			window[0] = false
-			startCryptoCollection()
 		end
 
 		-- The history is not hidden behind a missing optional library: the data is shown as is, and the icons get a single line of explanation.
@@ -1365,15 +2287,16 @@ end
 		imgui.Separator()
 
 		local list = periodRuns(period.key)
+		-- The list scrolls on its own, the action bar stays at the bottom.
+		imgui.BeginChild('##runs', imgui.ImVec2(-1, -actionBarHeight()), false)
 		if #list == 0 then
 			imgui.TextDisabled(txt('За этот период сборов не было.'))
 			if runs > 0 then
-				imgui.TextDisabled(txt('Итоги выше учтены, но подробности старых прогонов уже вытеснены.'))
+				imgui.TextDisabled(txt('Итоги выше учтены, но подробности старых сборов уже вытеснены.'))
+			elseif newest then
+				imgui.TextDisabled(txt('Последний сбор: ' .. formatDateTime(newest)))
 			end
-			return
 		end
-
-		imgui.BeginChild('##runs', imgui.ImVec2(-1, -1), false)
 		for _, run in ipairs(list) do
 			local key = tostring(run.ts)
 			if drawRunCard(run, key, selectedRun == key) then
@@ -1391,6 +2314,7 @@ end
 			end
 		end
 		imgui.EndChild()
+		drawActionBar()
 	end
 
 	local DEBUG_LEVEL_NAMES = {[0] = 'Выключена', [1] = 'Обычная', [2] = 'Подробная'}
@@ -1431,6 +2355,8 @@ end
 		if imgui.Checkbox(txt('Собирать автоматически'), uiAuto) then
 			setAutoCollect(uiAuto[0])
 		end
+		imgui.SameLine()
+		imgui.TextDisabled(txt('(/crauto)'))
 		local value, changed = drawStepper('autoint', s.auto_interval_hours, 1, AUTO_INTERVAL_MAX, 1, 3, ' ч', COLOR_TIME, 'каждые')
 		if changed then
 			s.auto_interval_hours = value
@@ -1449,37 +2375,39 @@ end
 		if s.auto_collect then
 			imgui.TextColored(COLOR_GOOD, txt(autoStatusText()))
 		end
-		textNoteWrapped(AUTO_TIMING_NOTE .. ' Команды /crstart и /crstop делают то же самое, /crstop заодно останавливает идущий сбор.')
+		textNoteWrapped(AUTO_TIMING_NOTE .. ' Команда /crauto включает и выключает его. /crstop останавливает идущий сбор и тоже выключает автосбор.')
 		imgui.Separator()
 
-		imgui.TextColored(COLOR_GOLD, txt('Охлаждение карт'))
-		value, changed = drawStepper('coolurg', s.cooling_urgent, 0, 100, 1, 10, '%', COLOR_BAD, 'срочно обслужить')
+		imgui.TextColored(COLOR_GOLD, txt('Охлаждение карт: когда предупреждать'))
+		value, changed = drawStepper('coolurg', s.cooling_urgent, 0, 100, 1, 10, '%', COLOR_BAD, 'ниже - красный, пора срочно')
 		if changed then
 			s.cooling_urgent = value
 			dirty = true
 		end
-		value, changed = drawStepper('coolsoon', s.cooling_soon, 0, 100, 1, 10, '%', COLOR_WARN, 'обслужить вскоре')
+		value, changed = drawStepper('coolsoon', s.cooling_soon, 0, 100, 1, 10, '%', COLOR_WARN, 'ниже - жёлтый, скоро пора')
 		if changed then
 			s.cooling_soon = value
 			dirty = true
 		end
+		textNoteWrapped('Влияет только на цвет в истории и на сводку в чате. Охлаждающую жидкость скрипт не заливает.')
 		imgui.Separator()
 
-		imgui.TextColored(COLOR_GOLD, txt('Счёт за электроэнергию'))
-		value, changed = drawStepper('balurg', s.balance_urgent, 0, BALANCE_MAX_MLN, 1, 5, ' млн', COLOR_BAD, 'срочно пополнить')
+		imgui.TextColored(COLOR_GOLD, txt('Электричество домов: когда предупреждать'))
+		value, changed = drawStepper('balurg', s.balance_urgent, 0, BALANCE_MAX_MLN, 1, 5, ' млн', COLOR_BAD, 'ниже - красный, пора срочно')
 		if changed then
 			s.balance_urgent = value
 			dirty = true
 		end
-		value, changed = drawStepper('balsoon', s.balance_soon, 0, BALANCE_MAX_MLN, 1, 5, ' млн', COLOR_WARN, 'пополнить вскоре')
+		value, changed = drawStepper('balsoon', s.balance_soon, 0, BALANCE_MAX_MLN, 1, 5, ' млн', COLOR_WARN, 'ниже - жёлтый, скоро пора')
 		if changed then
 			s.balance_soon = value
 			dirty = true
 		end
+		textNoteWrapped('Влияет только на цвет в истории и на сводку в чате. На пополнение не влияет: /crpay всегда пополняет до максимума.')
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Игнорируемые дома'))
-		textNoteWrapped('Эти дома скрипт пропускает при обходе, даже если в них есть доступ к картам.')
+		textNoteWrapped('Эти дома скрипт пропускает и при сборе, и при пополнении электричества.')
 
 		local ignoredList = {}
 		for numStr in pairs(parseIgnoredHouses()) do
@@ -1520,7 +2448,43 @@ end
 				dirty = true
 			end
 		end
-		textNoteWrapped('Кратко - итог и только дома, где пора обслужить карты, пополнить счёт или карты на паузе. Всё по домам - в окне истории.')
+		textNoteWrapped('Кратко - итог и только дома, где пора обслужить карты, пополнить счёт или карты на паузе. Всё по домам - на вкладке «Главная».')
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Telegram'))
+		if tg.effil then
+			uiTelegram[0] = s.telegram
+			if imgui.Checkbox(txt('Присылать итоги сбора в Telegram'), uiTelegram) then
+				s.telegram = uiTelegram[0]
+				dirty = true
+			end
+			imgui.SameLine()
+			if imgui.Button(txt('Инструкция') .. '###telegram_guide') then
+				os.execute('start ' .. tg.GUIDE)
+			end
+			imgui.PushItemWidth(330)
+			if imgui.InputText(txt('Токен') .. '###telegram_token', uiTgToken, ffi.sizeof(uiTgToken), imgui.InputTextFlags.Password) then
+				s.telegram_token = ffi.string(uiTgToken):gsub('%s', '')
+				dirty = true
+			end
+			if imgui.InputText(txt('Chat ID') .. '###telegram_chat', uiTgChat, ffi.sizeof(uiTgChat)) then
+				s.telegram_chat = ffi.string(uiTgChat):gsub('%s', '')
+				dirty = true
+			end
+			imgui.PopItemWidth()
+			if imgui.Button(txt('Проверить') .. '###telegram_test') then tg.test() end
+			if tg.queue[1] then
+				imgui.SameLine()
+				imgui.TextDisabled(txt('Отправляю...'))
+			elseif tg.state then
+				if not tg.state.bad then imgui.SameLine() end
+				imgui.TextColored(tg.state.bad and COLOR_BAD or COLOR_GOOD, txt(tg.state.text))
+				if tg.state.answer then textNoteWrapped('Ответ Telegram: ' .. tg.state.answer) end
+			end
+			textNoteWrapped('Нужен свой бот, настройка займёт пару минут. Придёт итог каждого сбора, срыв и выключение автосбора.')
+		else
+			textNoteWrapped('Нет библиотеки effil, поэтому уведомления недоступны. Она есть в сборке MoonLoader из лаунчера Arizona.')
+		end
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Отладка'))
@@ -1557,7 +2521,7 @@ end
 			if s.silent then ticker.active = false end
 			dirty = true
 		end
-		textNoteWrapped('Только итоги сбора в чат, без показа деталей по домам на экране. Может помочь в том случае, если при сборе вылетает игра.')
+		textNoteWrapped('Только итоги в чат, без хода сбора и пополнения на экране. Может помочь в том случае, если при сборе вылетает игра.')
 		imgui.Separator()
 
 		if dirty then
@@ -1580,12 +2544,12 @@ end
 			if imgui.Button(txt('Очистить историю') .. '###clearhistory') then
 				confirmClear = true
 			end
-			textNoteWrapped('Удалит все прогоны и дневные итоги без возможности вернуть. Настройки останутся.')
+			textNoteWrapped('Удалит все сборы и дневные итоги без возможности вернуть. Настройки останутся.')
 		else
 			imgui.TextColored(COLOR_BAD, txt('Удалить всю историю сборов? Это необратимо.'))
 			if imgui.Button(txt('Да, удалить') .. '###clearyes') then
 				os.remove(historyPath())
-				os.remove(dailyPath())
+				daily.clear()
 				loadWindowData()
 				-- Not "no history, start now": that would fire seconds later while this window is still open.
 				auto.lastTs, auto.lastStatus = nil, nil
@@ -1600,10 +2564,36 @@ end
 
 	local function drawHelpTab()
 		imgui.TextColored(COLOR_GOLD, txt('Что делает'))
-		imgui.TextWrapped(txt('Обходит все ваши дома с майнинг-фермами, забирает накопленную криптовалюту с каждой видеокарты и запускает те карты, что стоят на паузе, если в них осталась охлаждающая жидкость. По окончании пишет итоги в чат и сохраняет прогон в историю.'))
+		imgui.TextWrapped(txt('Обходит все ваши дома с майнинг-фермами, забирает накопленную криптовалюту с каждой видеокарты и запускает те карты, что стоят на паузе, если в них осталась охлаждающая жидкость. По окончании пишет итоги в чат и сохраняет сбор в историю.'))
 		textNoteWrapped('Нужна «Флешка майнера»: именно через неё скрипт открывает список домов. Без неё сбор не запустится.')
-		textNoteWrapped('Не заливает охлаждающую жидкость и не пополняет счёт за электроэнергию - только показывает, где это пора сделать.')
-		imgui.TextWrapped(txt('Автосбор (вкладка «Настройки» или /crstart) запускает сбор сам: через заданное число часов после прошлого сбора. Если вы заняты (открыт диалог или чат) или сбор прервался, он пробует снова через несколько минут. ' .. AUTO_TIMING_NOTE .. ' Остановить всё - /crstop.'))
+		textNoteWrapped('Охлаждающую жидкость не заливает, только показывает, где пора.')
+		imgui.TextWrapped(txt('Автосбор (вкладка «Настройки» или /crauto) запускает сбор сам: через заданное число часов после прошлого сбора. Если вы заняты (открыт диалог или чат) или сбор прервался, он пробует снова через несколько минут. ' .. AUTO_TIMING_NOTE .. ' Остановить всё - /crstop.'))
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Пополнение электричества'))
+		imgui.TextWrapped(txt('Введите /crpay или откройте в банке список домов и нажмите первую строку «Пополнить все дома». Скрипт сам пройдёт по домам, ход видно внизу экрана. Остановить - /crstop.'))
+		textNoteWrapped('Пополняет до максимума, флешка майнера для этого не нужна. Сам, без вашей команды, не платит. Пропускает дома из списка игнорируемых и те, что игра не даёт пополнить: чужие, квартиры, без подвала.')
+		textNoteWrapped('На «Главной» видно, сколько денег внесено за период. Считается и то, что вы платите в банке сами.')
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Доход и курс'))
+		imgui.TextWrapped(txt('Доход - это добыча по курсу банка того дня, когда она собрана. Раз в день, после сбора, скрипт сам звонит в банк (8828), узнаёт курс и закрывает телефон.'))
+		textNoteWrapped('Если телефон открыт, сам не звонит. Узнать курс ещё раз можно кнопкой «Обновить» на «Главной», открытый телефон она закроет. Расходы из дохода не вычитаются.')
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Telegram'))
+		imgui.TextWrapped(txt('Скрипт может присылать итог каждого сбора в Telegram через вашего бота, а ещё написать, если сбор прервался или автосбор выключился. Включается на вкладке «Настройки», там же ссылка на инструкцию.'))
+		textNoteWrapped('Если автосбор срывается несколько раз подряд, придёт одно сообщение. После /crstop ничего не приходит.')
+		imgui.Separator()
+
+		imgui.TextColored(COLOR_GOLD, txt('Цвета'))
+		imgui.TextColored(COLOR_BAD, txt('Красный'))
+		imgui.SameLine()
+		imgui.TextDisabled(txt('- пора срочно: охлаждения или денег на счёте дома осталось мало'))
+		imgui.TextColored(COLOR_WARN, txt('Жёлтый'))
+		imgui.SameLine()
+		imgui.TextDisabled(txt('- скоро пора'))
+		textNoteWrapped('Когда менять цвет, задаётся в настройках. На сбор и пополнение это не влияет.')
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Страница на сайте'))
@@ -1621,27 +2611,24 @@ end
 		imgui.TextColored(COLOR_GOLD, txt('Команды'))
 		imgui.Text(txt('/crypto'))
 		imgui.SameLine()
-		imgui.TextDisabled(txt('- запустить сбор'))
+		imgui.TextDisabled(txt('- открыть это окно'))
 		imgui.Text(txt('/crstart'))
 		imgui.SameLine()
-		imgui.TextDisabled(txt('- включить автосбор'))
+		imgui.TextDisabled(txt('- начать сбор'))
+		imgui.Text(txt('/crpay'))
+		imgui.SameLine()
+		imgui.TextDisabled(txt('- пополнить электричество во всех домах'))
 		imgui.Text(txt('/crstop'))
 		imgui.SameLine()
-		imgui.TextDisabled(txt('- остановить сбор и автосбор'))
-		imgui.Text(txt('/crstats'))
+		imgui.TextDisabled(txt('- остановить сбор или пополнение и выключить автосбор'))
+		imgui.Text(txt('/crauto'))
 		imgui.SameLine()
-		imgui.TextDisabled(txt('- история и это окно'))
-		imgui.Text(txt('/crconfig'))
-		imgui.SameLine()
-		imgui.TextDisabled(txt('- настройки'))
+		imgui.TextDisabled(txt('- включить или выключить автосбор'))
 		imgui.Text(txt('/crupdate'))
 		imgui.SameLine()
 		imgui.TextDisabled(txt('- проверить обновления (ставит менеджер ArzHub)'))
-		imgui.Text(txt('/crhelp'))
-		imgui.SameLine()
-		imgui.TextDisabled(txt('- эта справка'))
-		textNoteWrapped('Сбор можно запустить и кнопкой на вкладке «История».')
-		textNoteWrapped('Старые команды тоже работают: /cstats, /cconfig и /chelp делают то же самое.')
+		textNoteWrapped('Сбор и пополнение можно запустить и кнопками внизу вкладки «Главная».')
+		textNoteWrapped('Раньше /crypto сразу начинала сбор, теперь для этого /crstart. Команды /crstats, /crconfig и /crhelp тоже открывают это окно.')
 		imgui.Separator()
 
 		imgui.TextColored(COLOR_GOLD, txt('Файлы'))
@@ -1649,7 +2636,7 @@ end
 		if imgui.Button(txt('Открыть папку') .. '###opendirhelp') then
 			os.execute('explorer "' .. configDir() .. '"')
 		end
-		textNoteWrapped('Там лежат настройки, история сборов и файл отладки. Историю можно удалить кнопкой в настройках.')
+		textNoteWrapped('Там лежат настройки, история сборов и файл отладки. Историю можно удалить кнопкой в настройках. Не отправляйте никому config.ini: в нём токен вашего бота.')
 		if not iconsReady then
 			textNoteWrapped('Значки в окне рисует библиотека fAwesome6. Её нет - поэтому вместо значков подписи словами. Положите fAwesome6.lua в moonloader/lib, если хотите компактный вид.')
 		end
@@ -1669,7 +2656,7 @@ end
 						return forcedTab == name and TAB_SET_SELECTED or 0
 					end
 
-					if imgui.BeginTabItem(txt('История'), nil, tabFlag('history')) then
+					if imgui.BeginTabItem(txt('Главная'), nil, tabFlag('history')) then
 						drawHistoryTab()
 						imgui.EndTabItem()
 					end
@@ -1841,8 +2828,10 @@ local function fetchManifestEntry(onEntry, onError)
 		onError()
 	end)
 
+	-- The id and version tell the site which scripts run without the manager, nothing else is sent.
+	local url = UPDATE_MANIFEST_URL .. '?script=' .. UPDATE_SCRIPT_ID .. '&v=' .. thisScript().version
 	-- Only the final status: at STATUS_ENDDOWNLOADDATA the file may not be in place yet, and decodeJson('') is logged as an exception even under pcall.
-	downloadUrlToFile(UPDATE_MANIFEST_URL, manifestPath, function(_, status)
+	downloadUrlToFile(url, manifestPath, function(_, status)
 		if status ~= dl_status.STATUSEX_ENDDOWNLOAD or not claim() then return end
 		local content = readFile(manifestPath)
 		removeIfExists(manifestPath)
@@ -1915,18 +2904,20 @@ function main()
 	removeIfExists(thisScript().path .. '.manifest.tmp')
 
 	if hasWindow then
-		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFC870}/crypto{FFFFFF}. История: {FFC870}/crstats{FFFFFF}. Настройка: {FFC870}/crconfig'), -1)
+		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Меню: {FFC870}/crypto{FFFFFF}. Сбор: {FFC870}/crstart'), -1)
 	else
-		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Сбор: {FFC870}/crypto{FFFFFF}. Статистика: {FFC870}/crstats'), -1)
+		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Команды: {FFC870}/crypto{FFFFFF}. Сбор: {FFC870}/crstart'), -1)
 		sampAddChatMessage(tag .. cyr('{D8D8D8}Библиотеки {FFFFFF}mimgui{D8D8D8} нет, поэтому окна не будет.'), -1)
 	end
-	sampRegisterChatCommand('crypto', startCryptoCollection)
+	sampRegisterChatCommand('crypto', showMain)
 	sampRegisterChatCommand('crconfig', showConfig)
 	sampRegisterChatCommand('crstats', showCollectionStats)
 	sampRegisterChatCommand('crupdate', checkForUpdate)
 	sampRegisterChatCommand('crhelp', showHelp)
-	sampRegisterChatCommand('crstart', startAutoCollect)
+	sampRegisterChatCommand('crstart', startByCommand)
+	sampRegisterChatCommand('crauto', toggleAutoCollect)
 	sampRegisterChatCommand('crstop', stopEverything)
+	sampRegisterChatCommand('crpay', pay.command)
 	-- Old names: never advertised anywhere anymore, kept only for people used to them.
 	sampRegisterChatCommand('cconfig', showConfig)
 	sampRegisterChatCommand('cstats', showCollectionStats)
@@ -1948,6 +2939,10 @@ function main()
 				debugLog('RESP. отправлено')
 			end
 		end
+		pay.tick()
+		rate.tick()
+		tg.tick()
+		if daily.saveAt and os.clock() >= daily.saveAt then daily.flush() end
 		if finishDue then
 			if isEnabled then
 				finishCollection()
@@ -1960,9 +2955,9 @@ function main()
 			-- Retrying cannot fix either reason, so the timer goes off instead of firing every few minutes; nothing was collected, so no history record.
 			local wasAuto = config.settings.auto_collect
 			if wasAuto then setAutoCollect(false) end
-			stopCollection(false, true)
+			stopCollection(false, true, (wasAuto and 'автосбор выключен. ' or 'сбор не начался. ') .. reason)
 			if wasAuto then
-				sampAddChatMessage(tag .. cyr('{FF5555}' .. reason .. ', автосбор выключен.{FFFFFF} Включить снова: {FFC870}/crstart'), -1)
+				sampAddChatMessage(tag .. cyr('{FF5555}' .. reason .. ', автосбор выключен.{FFFFFF} Включить снова: {FFC870}/crauto'), -1)
 			end
 		end
 		if flashminerRetry and os.clock() >= flashminerRetry.at then
@@ -2013,7 +3008,7 @@ local function buildNotifyParts()
 end
 
 local function printHistoryHint()
-	sampAddChatMessage(tag .. cyr(':bar_chart: {D8D8D8}История всех сборов: {FFC870}/crstats'), -1)
+	sampAddChatMessage(tag .. cyr(':bar_chart: {D8D8D8}История всех сборов: {FFC870}/crypto'), -1)
 end
 
 -- Colour as a signal in the chat, as in the window: a zero is muted, a harvest or a problem is coloured, everything else is white.
@@ -2027,6 +3022,57 @@ end
 --- Whether the house needs a visit: paused cards, cooling getting low or a low account.
 local function houseNeedsAttention(house)
 	return house.cards.paused > 0 or house.cards.soon > 0 or house.cards.urgent > 0 or balanceLevel(house.balance) ~= nil
+end
+
+--- "Дом №821: на паузе 1, срочно обслужить 2, на счету 9,0 млн" for a house that needs a visit.
+function tg.houseLine(house)
+	local parts = {}
+	local function add(text, count) if count > 0 then parts[#parts + 1] = text .. ' ' .. count end end
+	add('на паузе', house.cards.paused)
+	add('срочно обслужить', house.cards.urgent)
+	add('скоро обслужить', house.cards.soon)
+	if balanceLevel(house.balance) then parts[#parts + 1] = 'на счету ' .. pay.mln(house.balance) end
+	return '⚠️ ' .. house.name .. ': ' .. table.concat(parts, ', ')
+end
+
+--- "450 BTC, 3 ASC (≈ 22,1 млн $)" at the last known rate, nil when nothing was collected. Called before the stats are reset.
+---@param days table see daily.read
+function tg.collected(days)
+	local parts = buildNotifyParts()
+	if #parts == 0 then return nil end
+	local known = rate.latest(days)
+	local income = known and cryptoAnalysys.btc * known.btcRate + cryptoAnalysys.asc * (tonumber(known.ascRate) or 0) or 0
+	return table.concat(parts, ', ') .. (income > 0 and ' (≈ ' .. pay.shortMoney(income) .. ')' or '')
+end
+
+---@param days table see daily.read
+function tg.finished(run, days)
+	auto.failing = false
+	if not config.settings.telegram then return end
+	local collected = tg.collected(days)
+	collected = collected and 'Собрано: ' .. collected or 'Ничего не собрано'
+	local lines = {'✅ ' .. tg.who() .. ': сбор завершён за ' .. formatDuration(run.duration), collected .. ', домов: ' .. #run.houses}
+	for _, house in ipairs(run.houses) do
+		if houseNeedsAttention(house) then lines[#lines + 1] = tg.houseLine(house) end
+	end
+	if config.settings.auto_collect then lines[#lines + 1] = 'Следующий автосбор через ' .. formatWait(autoIntervalSec()) end
+	tg.push(table.concat(lines, '\n'))
+end
+
+--- A run that did not finish by itself.
+---@param reason? string told instead of what was collected: nothing was, and auto-collect will not retry.
+function tg.failed(reason)
+	if reason then
+		tg.push('⛔ ' .. tg.who() .. ': ' .. reason)
+		return
+	end
+	local retries = config.settings.auto_collect
+	-- Auto-collect retries every few minutes: one message for the whole series.
+	if not config.settings.telegram or retries and auto.failing then return end
+	local collected = tg.collected(daily.read() or {})
+	local message = tg.push('❌ ' .. tg.who() .. ': сбор прерван' .. (collected and ', успели ' .. collected or '')
+		.. (retries and '\nПовтор через ' .. formatWait(autoRetrySec()) .. '. О следующих неудачах подряд не пишу.' or ''))
+	if message and retries then message.series, auto.failing = true, true end
 end
 
 local function printHouseLine(house, showBTC, showASC)
@@ -2086,7 +3132,7 @@ local function printLastRunToChat()
 		end
 	end
 	if not last or type(last.total) ~= 'table' then
-		sampAddChatMessage(tag .. cyr('{D8D8D8}История пуста. Запустите сбор командой {FFC870}/crypto'), -1)
+		sampAddChatMessage(tag .. cyr('{D8D8D8}История пуста. Запустите сбор командой {FFC870}/crstart'), -1)
 		return
 	end
 
@@ -2107,8 +3153,8 @@ end
 --- Help into the chat - the same text as the window tab, only shorter.
 local function printHelpToChat()
 	sampAddChatMessage(tag .. cyr('{FFD700}Crypto Collector{FFFFFF} собирает криптовалюту со всех домов через Флешку майнера.'), -1)
-	sampAddChatMessage(tag .. cyr('{FFC870}/crypto{FFFFFF} - запустить сбор, {FFC870}/crstats{FFFFFF} - статистика последнего сбора, {FFC870}/crupdate{FFFFFF} - проверить обновления.'), -1)
-	sampAddChatMessage(tag .. cyr('{FFC870}/crstart{FFFFFF} - автосбор раз в несколько часов, {FFC870}/crstop{FFFFFF} - остановить сбор и автосбор.'), -1)
+	sampAddChatMessage(tag .. cyr('{FFC870}/crstart{FFFFFF} - запустить сбор, {FFC870}/crstats{FFFFFF} - статистика последнего сбора, {FFC870}/crupdate{FFFFFF} - проверить обновления.'), -1)
+	sampAddChatMessage(tag .. cyr('{FFC870}/crauto{FFFFFF} - включить или выключить автосбор раз в несколько часов, {FFC870}/crstop{FFFFFF} - остановить сбор и автосбор, {FFC870}/crpay{FFFFFF} - пополнить электричество.'), -1)
 	sampAddChatMessage(tag .. cyr('{D8D8D8}Пороги охлаждения и счёта, тихий режим и отладка настраиваются в файле:'), -1)
 	sampAddChatMessage(tag .. cyr('{D8D8D8}' .. configDir() .. '\\config.ini'), -1)
 	sampAddChatMessage(tag .. cyr('{D8D8D8}Окно с историей и настройками появится, если положить {FFFFFF}mimgui{D8D8D8} в moonloader/lib.'), -1)
@@ -2154,6 +3200,9 @@ function finishCollection()
     flashminerRetry, finishDue, clickedHouse = nil, false, nil
     stopTicker()
     local run = writeLastRunFile('success')
+    local days = daily.read() or {}
+    rate.afterRun(days)
+    tg.finished(run, days)
  	-- Build the collection summary.
 	local summaryParts = buildSummaryParts()
 	local notifyParts = buildNotifyParts()
@@ -2195,8 +3244,8 @@ function finishCollection()
     end
 end
 
---- Stop the collection when it is interrupted. quiet: /crstop already said what stopped, so only the collected summary is printed; noRecord: nothing was collected, keep it out of the history.
-function stopCollection(quiet, noRecord)
+--- Stop the collection when it is interrupted. quiet: /crstop already said what stopped, so only the collected summary is printed; noRecord: nothing was collected, keep it out of the history; reason: see tg.failed.
+function stopCollection(quiet, noRecord, reason)
 	debugLog('stopCollection: дом=' .. currentHouseIndex .. ' isCollecting=' .. tostring(isCollecting) .. ' isEnablingInHouse=' .. tostring(isEnablingInHouse))
 	isEnabled = false
 	isCollecting = false
@@ -2214,6 +3263,7 @@ function stopCollection(quiet, noRecord)
 	-- Build the message about what was collected (before the stats are reset).
 	local summaryParts = buildSummaryParts()
 	local notifyParts = buildNotifyParts()
+	if not quiet then tg.failed(reason) end
 
 	-- Show the notification with a callback that writes into the chat.
 	if quiet then
@@ -2276,7 +3326,7 @@ local function goToNextHouse(extraDelay)
 		-- Reset the cards slot so the previous house counter does not linger.
 		updateTicker('анализ...')
 		wait(1000)
-		-- /crstop (and maybe a new /crypto) may have come during the pause.
+		-- /crstop (and maybe a new /crstart) may have come during the pause.
 		if not isEnabled or runId ~= run then
 			return
 		end
@@ -2320,7 +3370,7 @@ local function skipHouse(label)
 	flashminerRetry = {at = os.clock() + 2.5, step = currentHouseIndex}
 end
 
---- /crstart: turn the timer on and say when it fires.
+--- Turn the timer on and say when it fires.
 function startAutoCollect()
 	setAutoCollect(true)
 	local left = auto.nextAt - os.time()
@@ -2328,13 +3378,36 @@ function startAutoCollect()
 	sampAddChatMessage(tag .. cyr('{FFC870}Автосбор включён:{FFFFFF} каждые ' .. formatWait(autoIntervalSec()) .. ', ' .. when .. '. Отключить: {FFC870}/crstop'), -1)
 end
 
+--- /crauto: the timer on or off; a run in progress goes on either way.
+function toggleAutoCollect()
+	if config.settings.auto_collect then
+		setAutoCollect(false)
+		sampAddChatMessage(tag .. cyr('{FFC870}Автосбор выключен.{FFFFFF} Включить снова: {FFC870}/crauto'), -1)
+	else
+		startAutoCollect()
+	end
+end
+
+--- /crstart: a run now, unless one is going on already.
+function startByCommand()
+	if isEnabled then
+		sampAddChatMessage(tag .. cyr('Сбор уже идёт. Остановить: {FFC870}/crstop'), -1)
+		return
+	end
+	startCryptoCollection()
+end
+
 --- /crstop: stop the run in progress and the timer, saying which of them was on.
 function stopEverything()
 	local wasRunning, wasAuto = isEnabled, config.settings.auto_collect
+	if pay.run then
+		pay.stop()
+		if not wasRunning and not wasAuto then return end
+	end
 	if wasAuto then
 		setAutoCollect(false)
 	end
-	local back = ' Включить снова: {FFC870}/crstart{FFFFFF} или в {FFC870}/crconfig{FFFFFF}.'
+	local back = ' Включить снова: {FFC870}/crauto{FFFFFF}.'
 	local message
 	if wasRunning and wasAuto then
 		message = 'Сбор остановлен. Автосбор тоже выключен.' .. back
@@ -2351,6 +3424,15 @@ function stopEverything()
 	end
 end
 
+--- /crypto: the window, or the list of commands without mimgui.
+function showMain()
+	if hasWindow then
+		openWindow('history')
+	else
+		printHelpToChat()
+	end
+end
+
 function showCollectionStats()
 	if hasWindow then
 		openWindow('history')
@@ -2360,6 +3442,18 @@ function showCollectionStats()
 end
 
 function startCryptoCollection()
+	if pay.view and sampIsDialogActive() then
+		pay.say('Сначала закройте список домов.')
+		return
+	end
+	if pay.run then
+		pay.say('Идёт пополнение, сбор можно начать после него. Остановить: {FFC870}/crstop')
+		return
+	end
+	if auto.calling() then
+		pay.say(auto.calling())
+		return
+	end
 	-- Check MiningTool.
 	isMiningToolActive = checkMiningToolActivity()
 	debugLog('startCryptoCollection: MiningTool активен=' .. tostring(isMiningToolActive))
@@ -2396,6 +3490,14 @@ end
 
 function sampev.onServerMessage(color,rawText)
 	debugCtx = 'msg'
+	pay.count(rawText)
+	if pay.run or os.clock() < math.max(pay.late, pay.hush) then
+		local text = cyr:decode(rawText)
+		debugLog('пополнение: чат ' .. tostring(color) .. ' ' .. text)
+		pay.onMessage(text)
+		-- Comes with every list, once per payment.
+		if (pay.run or os.clock() < pay.hush) and text:find(pay.marks.prompt, 1, true) then return false end
+	end
 	if not isEnabled then
 		return
 	end
@@ -2468,8 +3570,18 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 		debugLog('лишний список домов, скрываем')
 		return false
 	end
+	if rate.onDialog(id, rawText) == false then return false end
 	if not isEnabled then
-		return  -- With no run in progress, dialogs are none of our business.
+		-- No collection: the dialog may belong to a top-up, or be the bank list our row goes into.
+		pay.view = nil
+		local title, text = cyr:decode(rawTitle), cyr:decode(rawText)
+		if pay.run then
+			debugLog('пополнение: dlg=' .. tostring(id) .. ' "' .. title .. '" стиль=' .. tostring(style) .. ' этап=' .. pay.run.stage .. '\n' .. text)
+			if pay.onDialog(id, style, title, text) == false then return false end
+		end
+		if pay.run then return end
+		if pay.closeLate(id, style, title, text) then return false end
+		return pay.decorate(id, style, title, button1, button2, text)
 	end
 
 	local title = cyr:decode(rawTitle)
@@ -2788,4 +3900,43 @@ function sampev.onShowDialog(id, style, rawTitle, button1, button2, rawText)
 		sampSendDialogResponsed(id, 1, 0)
 		return false
 	end
+end
+
+--- Clicks in the house list with our row: ours starts the top-up, the rest keep the index the server knows.
+function sampev.onSendDialogResponse(id, button, item, input)
+	local view = pay.view
+	if not view or view.id ~= id then return end
+	pay.view = nil
+	if button ~= 1 then return end
+	if item == 0 then
+		pay.begin(id, view.houses)
+		return false
+	end
+	return {id, button, item - 1, input}
+end
+
+--- Keeps track of the phone by the page's own reports.
+function onSendPacket(id, bs)
+	if id ~= 220 or not bs then return end
+	raknetBitStreamResetReadPointer(bs)
+	local ok, err = pcall(function()
+		raknetBitStreamIgnoreBits(bs, 8)
+		if raknetBitStreamReadInt8(bs) ~= 18 then return end
+		local event = raknetBitStreamReadString(bs, raknetBitStreamReadInt16(bs))
+		if event:find(pay.PHONE_VIEW, 1, true) == 1 then
+			pay.phone, pay.reported = event:sub(#pay.PHONE_VIEW + 1) == 'Phone', true
+		end
+	end)
+	raknetBitStreamResetReadPointer(bs)
+	if not ok then print('onSendPacket: ' .. tostring(err)) end
+end
+
+--- A list with our row outlives the script with shifted rows, and a kept one stays unanswered: both are closed on the server.
+function onScriptTerminate(scr)
+	if scr ~= thisScript() then return end
+	local id = pay.view and pay.view.id or pay.reply and pay.reply.id or pay.run and pay.run.listId
+	if rate.reply then sampSendDialogResponse(rate.reply.id, 0, 0, '') end
+	if rate.phone and rate.phone.opened and not rate.phone.sent and pay.phone and not pay.run then sampSendChat('/phone') end
+	if id then sampSendDialogResponse(id, 0, 0, '') end
+	daily.flush()
 end
