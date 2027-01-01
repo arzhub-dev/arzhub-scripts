@@ -233,7 +233,8 @@
       "alt_filenames": [
         "[TheMY3] Crypto Collector.lua"
       ],
-      "page": "https://arzhub.top/hub/crypto-collector"
+      "page": "https://arzhub.top/hub/crypto-collector",
+      "telegram": true
     },
     {
       "id": "auto-spawn",
