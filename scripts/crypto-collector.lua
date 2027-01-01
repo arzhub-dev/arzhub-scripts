@@ -1,14 +1,12 @@
 script_name('Crypto Collector')
 script_author('ArzHub')
-script_version('4.0.0')
+script_version('4.0.1')
 script_url('https://arzhub.top/hub/crypto-collector')
 
 local sampev = require("samp.events")
 local inicfg = require('inicfg')
 local moonloader = require('moonloader')  -- Needed for moonloader.download_status (the update check).
--- The window is built on mimgui, and not everyone has it. Hence the pcall: with no library the script still works like 2.3.0 - collection, history, settings from the ini, output to the chat.
-local hasWindow, imgui = pcall(require, 'mimgui')
-if not hasWindow then imgui = nil end
+local imgui = require('mimgui')
 local encoding = require('encoding')
 encoding.default = 'UTF-8'
 local cyr = encoding.CP1251
@@ -70,7 +68,7 @@ local config = {
 		auto_collect = false,
 		auto_interval_hours = 4,
 		auto_retry_minutes = 5,
-		-- Per-house summary in the chat after a run: 'full' (every house), 'short' (only houses that need attention, every house without mimgui) or 'off' (the total only).
+		-- Per-house summary in the chat after a run: 'full' (every house), 'short' (only houses that need attention) or 'off' (the total only).
 		chat_summary = 'full',
 		-- Results to the player's own Telegram bot.
 		telegram = false,
@@ -1451,10 +1449,11 @@ function tg.tick()
 	end
 end
 
-local window      -- Window state pointer, alive only together with mimgui.
+local window      -- Window state pointer.
 local openWindow  -- Open the window on a given tab.
 
-if hasWindow then
+-- A block of its own: its locals would not fit into the limit of 200 for the chunk.
+do
 -- The theme block sits unindented: the release check compares it with the shared copy line by line.
 -- arzhub-theme:begin
 -- ArzHub palette (arzhub.top) and the mimgui style built from it; every ArzHub script carries this same block.
@@ -2682,7 +2681,7 @@ local VK_ESCAPE = 0x1B
 
 --- Esc closes the window. Done through window messages rather than by polling the key, because only here can the message be hidden from the game - otherwise Esc would close the window and open the pause menu at the same time. The message is swallowed only while our window is open, so the pause menu keeps working the rest of the time.
 function onWindowMessage(msg, wparam, lparam)
-	if not hasWindow or not window[0] then
+	if not window[0] then
 		return
 	end
 	if wparam ~= VK_ESCAPE or (msg ~= WM_KEYDOWN and msg ~= WM_KEYUP) then
@@ -2903,15 +2902,10 @@ function main()
 	removeIfExists(thisScript().path .. '.tmp')
 	removeIfExists(thisScript().path .. '.manifest.tmp')
 
-	if hasWindow then
-		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Меню: {FFC870}/crypto{FFFFFF}. Сбор: {FFC870}/crstart'), -1)
-	else
-		sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Команды: {FFC870}/crypto{FFFFFF}. Сбор: {FFC870}/crstart'), -1)
-		sampAddChatMessage(tag .. cyr('{D8D8D8}Библиотеки {FFFFFF}mimgui{D8D8D8} нет, поэтому окна не будет.'), -1)
-	end
+	sampAddChatMessage(tag .. cyr('Загружен {FFC870}v' .. thisScript().version .. '{FFFFFF}. Меню: {FFC870}/crypto{FFFFFF}. Сбор: {FFC870}/crstart'), -1)
 	sampRegisterChatCommand('crypto', showMain)
 	sampRegisterChatCommand('crconfig', showConfig)
-	sampRegisterChatCommand('crstats', showCollectionStats)
+	sampRegisterChatCommand('crstats', showMain)
 	sampRegisterChatCommand('crupdate', checkForUpdate)
 	sampRegisterChatCommand('crhelp', showHelp)
 	sampRegisterChatCommand('crstart', startByCommand)
@@ -2920,7 +2914,7 @@ function main()
 	sampRegisterChatCommand('crpay', pay.command)
 	-- Old names: never advertised anywhere anymore, kept only for people used to them.
 	sampRegisterChatCommand('cconfig', showConfig)
-	sampRegisterChatCommand('cstats', showCollectionStats)
+	sampRegisterChatCommand('cstats', showMain)
 	sampRegisterChatCommand('chelp', showHelp)
 	debugLog(string.format('=== запуск v%s, тихий режим %s, уровень отладки %d, вывод %s ===',
 		thisScript().version, config.settings.silent and 'вкл' or 'выкл', DEBUG_LEVEL, DEBUG_TARGET))
@@ -3093,11 +3087,11 @@ local function printHouseLine(house, showBTC, showASC)
 	sampAddChatMessage(tag .. cyr(table.concat(parts, ' | ')), -1)
 end
 
---- Per-house lines of a run, or of the given subset of its houses.
+--- Chat lines of the given houses of a run.
 local function printHouseStats(run, houses)
 	local showBTC = run.total.btc > 0
 	local showASC = run.total.asc > 0
-	for _, house in ipairs(houses or run.houses) do
+	for _, house in ipairs(houses) do
 		printHouseLine(house, showBTC, showASC)
 	end
 end
@@ -3105,8 +3099,6 @@ end
 --- The run header with its tail, the house lines by the summary mode and the history hint.
 local function printRunSummary(run, head)
 	local mode = config.settings.chat_summary
-	-- With no window the chat is the only place to see the houses, so 'short' means 'full' there.
-	if mode == 'short' and not hasWindow then mode = 'full' end
 	local houses, tail = nil, ''
 	if mode == 'full' then
 		houses, tail = run.houses, ' Статистика по домам:'
@@ -3122,59 +3114,12 @@ local function printRunSummary(run, head)
 	printHistoryHint()
 end
 
---- Last run stats into the chat. Needed when there is no window: without mimgui this is the only way to see them, and it behaves like 2.3.0.
-local function printLastRunToChat()
-	local runs = readHistory()
-	local last = nil
-	for _, run in ipairs(runs) do
-		if not last or (tonumber(run.ts) or 0) > (tonumber(last.ts) or 0) then
-			last = run
-		end
-	end
-	if not last or type(last.total) ~= 'table' then
-		sampAddChatMessage(tag .. cyr('{D8D8D8}История пуста. Запустите сбор командой {FFC870}/crstart'), -1)
-		return
-	end
-
-	local parts = {}
-	if (tonumber(last.total.btc) or 0) > 0 then
-		table.insert(parts, string.format(':coin: {FFD700}%d BTC{FFFFFF}', last.total.btc))
-	end
-	if (tonumber(last.total.asc) or 0) > 0 then
-		table.insert(parts, string.format(':arz: {FFA500}%d ASC{FFFFFF}', last.total.asc))
-	end
-	local collected = #parts > 0 and table.concat(parts, ' | ') or '{D8D8D8}ничего{FFFFFF}'
-	local interrupted = last.status ~= 'success' and ' {FF5555}Сбор был прерван.{FFFFFF}' or ''
-	sampAddChatMessage(tag .. cyr(string.format(':bar_chart: {FFC870}Последний сбор (%s).{FFFFFF}%s Собрано: %s',
-		formatDuration(last.duration), interrupted, collected)), -1)
-	printHouseStats(last)
-end
-
---- Help into the chat - the same text as the window tab, only shorter.
-local function printHelpToChat()
-	sampAddChatMessage(tag .. cyr('{FFD700}Crypto Collector{FFFFFF} собирает криптовалюту со всех домов через Флешку майнера.'), -1)
-	sampAddChatMessage(tag .. cyr('{FFC870}/crstart{FFFFFF} - запустить сбор, {FFC870}/crstats{FFFFFF} - статистика последнего сбора, {FFC870}/crupdate{FFFFFF} - проверить обновления.'), -1)
-	sampAddChatMessage(tag .. cyr('{FFC870}/crauto{FFFFFF} - включить или выключить автосбор раз в несколько часов, {FFC870}/crstop{FFFFFF} - остановить сбор и автосбор, {FFC870}/crpay{FFFFFF} - пополнить электричество.'), -1)
-	sampAddChatMessage(tag .. cyr('{D8D8D8}Пороги охлаждения и счёта, тихий режим и отладка настраиваются в файле:'), -1)
-	sampAddChatMessage(tag .. cyr('{D8D8D8}' .. configDir() .. '\\config.ini'), -1)
-	sampAddChatMessage(tag .. cyr('{D8D8D8}Окно с историей и настройками появится, если положить {FFFFFF}mimgui{D8D8D8} в moonloader/lib.'), -1)
-end
-
--- Entry points. With no mimgui there is no window, so the commands print into the chat the way 2.3.0 did. /cstats, /cconfig and /chelp still work, unadvertised, for those used to the old names.
+-- Entry points. /cstats, /cconfig and /chelp still work, unadvertised, for those used to the old names.
 function showHelp()
-	if hasWindow then
-		openWindow('help')
-	else
-		printHelpToChat()
-	end
+	openWindow('help')
 end
 
 function showConfig()
-	if not hasWindow then
-		sampAddChatMessage(tag .. cyr('{D8D8D8}Окно требует библиотеку {FFFFFF}mimgui{D8D8D8}, её нет. Настройки правятся в файле:'), -1)
-		sampAddChatMessage(tag .. cyr('{D8D8D8}' .. configDir() .. '\\config.ini'), -1)
-		return
-	end
 	openWindow('settings')
 end
 
@@ -3424,21 +3369,9 @@ function stopEverything()
 	end
 end
 
---- /crypto: the window, or the list of commands without mimgui.
+--- /crypto, and /crstats for those used to it.
 function showMain()
-	if hasWindow then
-		openWindow('history')
-	else
-		printHelpToChat()
-	end
-end
-
-function showCollectionStats()
-	if hasWindow then
-		openWindow('history')
-	else
-		printLastRunToChat()
-	end
+	openWindow('history')
 end
 
 function startCryptoCollection()
