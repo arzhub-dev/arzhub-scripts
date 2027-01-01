@@ -1,6 +1,6 @@
 script_name('Hired Plus')
 script_author('ArzHub')
-script_version('1.0.0')
+script_version('1.0.1')
 script_url('https://arzhub.top/hub/hired-plus')
 
 local moonloader = require('moonloader') -- download_status for the update check.
@@ -559,8 +559,10 @@ local function fetchManifestEntry(onEntry, onError)
         onError()
     end)
 
+    -- The id and version tell the site which scripts run without the manager, nothing else is sent.
+    local url = UPDATE_MANIFEST_URL .. '?script=' .. UPDATE_SCRIPT_ID .. '&v=' .. thisScript().version
     -- Only the final status: at STATUS_ENDDOWNLOADDATA the file may not be in place yet, and decodeJson('') is logged as an exception even under pcall.
-    downloadUrlToFile(UPDATE_MANIFEST_URL, manifestPath, function(_, status)
+    downloadUrlToFile(url, manifestPath, function(_, status)
         if status ~= dl_status.STATUSEX_ENDDOWNLOAD or not claim() then return end
         local content = readFile(manifestPath)
         removeIfExists(manifestPath)
